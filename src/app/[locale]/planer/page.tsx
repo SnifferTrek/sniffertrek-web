@@ -295,6 +295,7 @@ export default function PlanerPage() {
     | "insurance"
   >("route");
   const [expandedEtappen, setExpandedEtappen] = useState<number[]>([]);
+  const [dayStagesExpanded, setDayStagesExpanded] = useState(false);
   const [hotelFocus, setHotelFocus] = useState<{ stopId: string; openBooking: boolean } | null>(null);
   const [hotelPanels, setHotelPanels] = useState<Record<string, "search" | "booking">>({});
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
@@ -4389,6 +4390,15 @@ export default function PlanerPage() {
                       <h3 className="font-semibold text-gray-900">
                         {tt("dayStages", { count: etappen.length })}
                       </h3>
+                      <button
+                        type="button"
+                        onClick={() => setDayStagesExpanded((expanded) => !expanded)}
+                        aria-expanded={dayStagesExpanded}
+                        className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-800"
+                      >
+                        {dayStagesExpanded ? "Tagesetappen zuklappen" : "Tagesetappen aufklappen"}
+                        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${dayStagesExpanded ? "rotate-180" : ""}`} />
+                      </button>
                       {(() => {
                         const expandableCount = Math.min(
                           etappen.length - 1,
@@ -4401,7 +4411,7 @@ export default function PlanerPage() {
                           <button
                             type="button"
                             onClick={() => setExpandedEtappen(allExpanded ? [] : expandableIndices)}
-                            className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-800"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-800"
                           >
                             {allExpanded ? "Alle Etappen zuklappen" : "Alle Etappen aufklappen"}
                             <ChevronDown className={`w-3.5 h-3.5 transition-transform ${allExpanded ? "rotate-180" : ""}`} />
@@ -4409,7 +4419,7 @@ export default function PlanerPage() {
                         );
                       })()}
                     </div>
-                    <div>
+                    {dayStagesExpanded && <div>
                       {(() => {
                         const addDaysLocal = (dateStr: string, days: number) => {
                           const [y, m, d] = dateStr.split("-").map(Number);
@@ -4652,7 +4662,7 @@ export default function PlanerPage() {
                         );
                       });
                       })()}
-                    </div>
+                    </div>}
                   </div>
                 )}
               </div>
