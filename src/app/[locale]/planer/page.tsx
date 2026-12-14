@@ -4399,25 +4399,6 @@ export default function PlanerPage() {
                         {dayStagesExpanded ? "Tagesetappen zuklappen" : "Tagesetappen aufklappen"}
                         <ChevronDown className={`w-3.5 h-3.5 transition-transform ${dayStagesExpanded ? "rotate-180" : ""}`} />
                       </button>
-                      {(() => {
-                        const expandableCount = Math.min(
-                          etappen.length - 1,
-                          currentRouteStops.filter((s) => s.name.trim() && s.type === "stop" && !!s.isHotel).length
-                        );
-                        if (expandableCount < 1) return null;
-                        const expandableIndices = Array.from({ length: expandableCount }, (_, i) => i);
-                        const allExpanded = expandableIndices.every((i) => expandedEtappen.includes(i));
-                        return (
-                          <button
-                            type="button"
-                            onClick={() => setExpandedEtappen(allExpanded ? [] : expandableIndices)}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-800"
-                          >
-                            {allExpanded ? "Alle Etappen zuklappen" : "Alle Etappen aufklappen"}
-                            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${allExpanded ? "rotate-180" : ""}`} />
-                          </button>
-                        );
-                      })()}
                     </div>
                     {dayStagesExpanded && <div>
                       {(() => {
