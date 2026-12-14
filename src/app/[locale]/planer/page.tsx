@@ -1712,10 +1712,6 @@ export default function PlanerPage() {
   const handleOptimizeRoute = () => {
     const waypointStops = currentRouteStops.filter((s) => s.type === "stop" && s.name.trim());
     if (waypointStops.length < 2) return;
-    if (waypointStops.length > 23) {
-      setRouteError(tt("routeOptimizeLimit"));
-      return;
-    }
     setOptimizeRoute(true);
   };
 
@@ -4255,7 +4251,6 @@ export default function PlanerPage() {
                 <div className="bg-white rounded-2xl px-4 py-3 shadow-sm border border-gray-100">
                   {(() => {
                     const waypointCount = currentRouteStops.filter((s) => s.type === "stop" && s.name.trim()).length;
-                    const tooMany = waypointCount >= 20;
                     const stats = [
                       { icon: Navigation, value: routeInfo?.distance || "—", active: !!routeInfo?.distance, label: tt("distance") },
                       { icon: Clock, value: routeInfo?.duration || "—", active: !!routeInfo?.duration, label: tt("driveTime") },
@@ -4276,9 +4271,9 @@ export default function PlanerPage() {
                             </div>
                           ))}
 
-                          {!tooMany && ((currentOrigin && currentDestination) || waypointCount >= 2) && (
+                          {((currentOrigin && currentDestination) || waypointCount >= 2) && (
                             <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-                              {currentOrigin && !tooMany && (
+                              {currentOrigin && (
                                 <button
                                   type="button"
                                   onClick={makeRoundTrip}
@@ -4286,7 +4281,7 @@ export default function PlanerPage() {
                                 >
                                   <Route className="w-3.5 h-3.5" />{tt("roundTripShort")}</button>
                               )}
-                              {currentOrigin && currentDestination && !tooMany && (
+                              {currentOrigin && currentDestination && (
                                 <button
                                   onClick={reverseRoute}
                                   className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:border-gray-300 hover:bg-gray-50"
@@ -4294,7 +4289,7 @@ export default function PlanerPage() {
                                   <ArrowDownUp className="w-3.5 h-3.5" />{tt("reverseRoute")}</button>
                               )}
 
-                              {waypointCount >= 2 && !tooMany && (
+                              {waypointCount >= 2 && (
                                 <button
                                   onClick={handleOptimizeRoute}
                                   disabled={optimizeRoute}
@@ -4317,15 +4312,6 @@ export default function PlanerPage() {
                           <p className="text-xs text-gray-400 mt-2">{tt("pickAutocomplete")}</p>
                         )}
 
-                        {tooMany && (
-                          <div className="mt-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
-                            <p className="text-xs text-amber-700">
-                              {tt("waypointsTooManyHint", { count: waypointCount })}
-                              <span className="ml-1">({waypointCount}/20)</span>{" "}
-                              Verwende die Pfeile oder «+ Stopp auf Karte», um die Route anzupassen.
-                            </p>
-                          </div>
-                        )}
                       </>
                     );
                   })()}
