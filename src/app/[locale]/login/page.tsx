@@ -23,6 +23,7 @@ import {
   resetPassword,
   resendSignupConfirmation,
 } from "@/lib/auth";
+import { isAuthEnabled } from "@/lib/authEnabled";
 import { isSupabaseConfigured } from "@/lib/supabase";
 
 const errorMessages: Record<string, string> = {
@@ -70,7 +71,13 @@ export default function LoginPage() {
   const [success, setSuccess] = useState("");
   const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
 
-  const configured = isSupabaseConfigured();
+  const configured = isAuthEnabled() && isSupabaseConfigured();
+
+  useEffect(() => {
+    if (!isAuthEnabled()) {
+      router.replace("/");
+    }
+  }, [router]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

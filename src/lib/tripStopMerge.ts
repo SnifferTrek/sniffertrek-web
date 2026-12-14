@@ -76,7 +76,7 @@ export function preserveStopPhotos(prev: Trip, next: Trip, allowClearIds?: Set<s
     let routesChanged = false;
     const routes = { ...next.routes };
     for (const key of Object.keys(routes) as (keyof typeof routes)[]) {
-      if (key === "routingOptions" || key === "bookedFlights") continue;
+      if (key === "routingOptions" || key === "bookedFlights" || key === "evChargers") continue;
       const route = routes[key];
       if (route && "stops" in route && route.stops) {
         const fixedRouteStops = fixStops(route.stops);

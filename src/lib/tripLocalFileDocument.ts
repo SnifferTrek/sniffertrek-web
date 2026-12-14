@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { buildEvChargersJsonDocument } from "./evChargersFile";
 import type { Trip } from "./types";
 import { hydrateTripMedia } from "./tripMediaSidecar";
 import { mergeStopsById, syncTripRouteStops } from "./tripStopMerge";
@@ -185,6 +186,20 @@ export async function buildTripFileBlobAsync(trip: Trip): Promise<Blob> {
     trip: prepared,
   };
   zip.file("trip.json", JSON.stringify(envelope));
+
+  if (prepared.routes?.evChargers?.sites?.length) {
+    zip.file(
+      "ladestationen.json",
+      JSON.stringify(
+        buildEvChargersJsonDocument(prepared.routes.evChargers, {
+          tripId: prepared.id,
+          tripName: prepared.name,
+        }),
+        null,
+        2
+      )
+    );
+  }
 
   const assets = await listTripPhotoAssets(prepared.id);
   const mediaFolder = zip.folder("media");

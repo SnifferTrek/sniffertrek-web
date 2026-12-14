@@ -140,7 +140,7 @@ function unionWithStoredStops(trip: Trip): Trip {
   if (trip.routes && stored.routes) {
     const routes = { ...trip.routes };
     for (const key of Object.keys(routes) as (keyof typeof routes)[]) {
-      if (key === "routingOptions" || key === "bookedFlights") continue;
+      if (key === "routingOptions" || key === "bookedFlights" || key === "evChargers") continue;
       const incoming = routes[key];
       const old = stored.routes[key];
       if (incoming && old && "stops" in incoming && "stops" in old && incoming.stops && old.stops) {

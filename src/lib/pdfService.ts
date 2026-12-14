@@ -1,5 +1,5 @@
 import jsPDF from "jspdf";
-import { Trip, RouteStop, Etappe, PdfPhotoPlacement, PdfPhotoLayout } from "./types";
+import { Trip, RouteStop, Etappe, PdfPhotoPlacement, PdfPhotoLayout, PlannedActivity } from "./types";
 import { computeHotelStaysTimeline, stopHasLodgingBooking } from "./hotelStopDates";
 import { hydrateTripMedia, readStopPhotoFromSidecar } from "./tripMediaSidecar";
 import { syncTripRouteStops } from "./tripStopMerge";
@@ -110,6 +110,10 @@ function extractCity(name: string): string {
   return fallback || cleaned;
 }
 
+function isCountryOnlyCity(value: string): boolean {
+  return new Set(["schweiz", "switzerland", "suisse", "svizzera", "deutschland", "germany", "italia", "italy", "osterreich", "austria"]).has(normalizePlaceKey(value));
+}
+
 function splitTextLines(doc: jsPDF, text: string, maxWidth: number): string[] {
   return doc.splitTextToSize(text, maxWidth);
 }
@@ -132,14 +136,22 @@ function collectAllHotelStops(trip: Trip): RouteStop[] {
     ...(trip.routes?.car?.stops || []),
     ...(trip.routes?.train?.stops || []),
   ];
-  const seen = new Set<string>();
-  return all.filter((s) => {
-    if (!s.isHotel || !s.name.trim()) return false;
-    const key = s.name.toLowerCase().trim();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const byKey = new Map<string, RouteStop>();
+  for (const s of all) {
+    if (!s.isHotel || !s.name.trim()) continue;
+    const key = normalizePlaceKey(s.bookingHotelName || s.name);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...s });
+      continue;
+    }
+    const existingNights = Math.max(0, Number(existing.hotelNights) || 0);
+    const addedNights = Math.max(0, Number(s.hotelNights) || 0);
+    existing.hotelNights = existingNights + addedNights || existingNights || addedNights;
+    if (!existing.hotelCheckIn && s.hotelCheckIn) existing.hotelCheckIn = s.hotelCheckIn;
+    if (!existing.bookingConfirmation && s.bookingConfirmation) existing.bookingConfirmation = s.bookingConfirmation;
+  }
+  return [...byKey.values()];
 }
 
 function normalizePlaceKey(value: string): string {
@@ -149,6 +161,29 @@ function normalizePlaceKey(value: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
+}
+
+function normalizeTripDate(value?: string): string {
+  const raw = (value || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const match = raw.match(/^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})$/);
+  return match ? `${match[3]}-${match[2].padStart(2, "0")}-${match[1].padStart(2, "0")}` : raw;
+}
+
+function cleanPdfText(value: string): string {
+  return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFD]/g, "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeDayTripKey(value: string): string {
+  return normalizePlaceKey(cleanPdfText(value).replace(/livignio/gi, "livigno"));
+}
+
+function normalizePdfPlaceIdentity(value: string): string {
+  const key = normalizePlaceKey(cleanPdfText(value).replace(/\([^)]*\)/g, ""));
+  // Old AI/PDF records used different labels for the same National Park
+  // visitor centre. They must occupy one place slot in the report.
+  if (key.includes("nationalparkzentrum") && key.includes("zernez")) return "nationalparkzentrum-zernez";
+  return key;
 }
 
 function collectRouteBriefStopsForPdf(trip: Trip): RouteStop[] {
@@ -167,6 +202,11 @@ function resolveEtappeIndexForPlaceStop(
   etappen: Etappe[],
   etappeStopsByIndex: RouteStop[][],
 ): number {
+  if (stop.discoveryStopId) {
+    for (let i = 0; i < etappeStopsByIndex.length; i++) {
+      if ((etappeStopsByIndex[i] || []).some((s) => s.id === stop.discoveryStopId)) return i;
+    }
+  }
   const pk = normalizePlaceKey(extractCity(stop.name));
   const nameKey = normalizePlaceKey(stop.name);
 
@@ -215,19 +255,20 @@ function resolveEtappeIndexForPlaceStop(
   return -1;
 }
 
-function collectAiDiscoveriesByEtappe(trip: Trip): Map<number, RouteStop[]> {
+function collectAiDiscoveriesByEtappe(trip: Trip, etappen: Etappe[], etappeStopsByIndex: RouteStop[][]): Map<number, RouteStop[]> {
   const grouped = new Map<number, RouteStop[]>();
   const seen = new Set<string>();
   for (const stop of trip.stops) {
     if (stop.type !== "stop" || !stop.discoverySource) continue;
     if (stop.discoverySource === "autocomplete") continue;
-    if (typeof stop.discoveryEtappeIndex !== "number") continue;
-    const dedupeKey = `${stop.discoveryEtappeIndex}:${normalizePlaceKey(stop.name)}`;
+    const resolvedIndex = resolveEtappeIndexForPlaceStop(stop, etappen, etappeStopsByIndex);
+    if (resolvedIndex < 0) continue;
+    const dedupeKey = normalizePlaceKey(stop.name);
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    const current = grouped.get(stop.discoveryEtappeIndex) || [];
+    const current = grouped.get(resolvedIndex) || [];
     current.push(stop);
-    grouped.set(stop.discoveryEtappeIndex, current);
+    grouped.set(resolvedIndex, current);
   }
   return grouped;
 }
@@ -238,7 +279,11 @@ function collectRouteBriefsByEtappe(
   etappeStopsByIndex: RouteStop[][],
 ): Map<number, RouteStop[]> {
   const grouped = new Map<number, RouteStop[]>();
+  const seen = new Set<string>();
   for (const stop of collectRouteBriefStopsForPdf(trip)) {
+    const canonical = normalizePlaceKey(stop.name.replace(/\([^)]*\)/g, ""));
+    if (seen.has(canonical) || [...seen].some((key) => placeKeysSoftMatch(key, canonical))) continue;
+    seen.add(canonical);
     const idx = resolveEtappeIndexForPlaceStop(stop, etappen, etappeStopsByIndex);
     if (idx < 0) continue;
     const list = grouped.get(idx) || [];
@@ -261,7 +306,7 @@ function findLodgingForEtappe(
   if (byCity) return byCity;
 
   const routeHotel = [...etappeStops].reverse().find((s) => s.isHotel);
-  if (routeHotel) {
+  if (routeHotel && placeKeysSoftMatch(normalizePlaceKey(extractCity(routeHotel.name)), toKey)) {
     return hotelStops.find((h) => h.id === routeHotel.id) ?? routeHotel;
   }
 
@@ -295,6 +340,7 @@ function resolveEtappeStationChain(et: Etappe, etappeStops: RouteStop[]): string
   const pushLeg = (name: string) => {
     const city = extractCity(name);
     if (!city) return;
+    if (isCountryOnlyCity(city)) return;
     const key = normalizePlaceKey(city);
     const last = fromLegs[fromLegs.length - 1];
     if (!last || normalizePlaceKey(last) !== key) fromLegs.push(city);
@@ -458,14 +504,38 @@ function mergeEtappePlaceStops(briefs: RouteStop[], discoveries: RouteStop[]): R
   const seen = new Set<string>();
   const out: RouteStop[] = [];
   const push = (s: RouteStop) => {
-    const key = `${normalizePlaceKey(s.name)}:${s.lat ?? ""}:${s.lng ?? ""}`;
+    // Ortsinfos und KI-Entdeckungen können dieselbe Ortschaft mit
+    // unterschiedlichen Koordinaten liefern. Für den PDF-Ort ist der Name
+    // die stabile Identität, sonst erscheint die Karte doppelt.
+    const key = normalizePlaceKey(s.name.replace(/\([^)]*\)/g, ""));
     if (seen.has(key)) return;
+    const duplicate = out.some((existing) => {
+      const existingKey = normalizePlaceKey(existing.name.replace(/\([^)]*\)/g, ""));
+      const sameName = existingKey === key || placeKeysSoftMatch(existingKey, key);
+      const closeCoords = existing.lat != null && existing.lng != null && s.lat != null && s.lng != null
+        && Math.abs(existing.lat - s.lat) < 0.01 && Math.abs(existing.lng - s.lng) < 0.01;
+      return sameName || closeCoords;
+    });
+    if (duplicate) return;
     seen.add(key);
     out.push(s);
   };
   for (const s of briefs) push(s);
   for (const s of discoveries) push(s);
   return out;
+}
+
+function orderPlaceStopsByRoute(places: RouteStop[], routeStops: RouteStop[]): RouteStop[] {
+  const routeIndex = new Map<string, number>();
+  routeStops.forEach((stop, index) => routeIndex.set(normalizePlaceKey(stop.name), index));
+  return [...places].sort((a, b) => {
+    const ai = routeIndex.get(normalizePlaceKey(a.name));
+    const bi = routeIndex.get(normalizePlaceKey(b.name));
+    if (ai !== undefined && bi !== undefined) return ai - bi;
+    if (ai !== undefined) return -1;
+    if (bi !== undefined) return 1;
+    return 0;
+  });
 }
 
 function drawHotelTabPanel(
@@ -770,6 +840,7 @@ function buildSegmentRows(
   }
 
   for (const leg of etappe.legs) {
+    if (isCountryOnlyCity(extractCity(leg.from)) || isCountryOnlyCity(extractCity(leg.to))) continue;
     rows.push({
       from: extractCity(leg.from),
       to: extractCity(leg.to),
@@ -1221,6 +1292,7 @@ async function loadMapImage(
   useTiledOverview?: boolean,
   /** Portrait + muted styles for the PDF Gesamtroute chapter page. */
   asOverviewChapter?: boolean,
+  extraRoutePolylines: string[] = [],
 ): Promise<string | null> {
   const isValidCoord = (lat?: number, lng?: number) => {
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
@@ -1236,7 +1308,8 @@ async function loadMapImage(
       s.hotelCheckIn ||
       Number(s.hotelNights || 0) > 0
     );
-  const valid = stops.filter((s) => isValidCoord(s.lat, s.lng));
+  const valid = (asOverviewChapter && markerStops && markerStops.length > 0 ? markerStops : stops)
+    .filter((s) => isValidCoord(s.lat, s.lng));
 
   const markerSource = (markerStops && markerStops.length > 0 ? markerStops : valid)
     .filter((s) => isValidCoord(s.lat, s.lng));
@@ -1297,9 +1370,11 @@ async function loadMapImage(
   const STATIC_MAP_W = asOverviewChapter ? 480 : 640;
   const STATIC_MAP_H = asOverviewChapter ? 640 : 500;
   const STATIC_MAP_SCALE = 2;
+  const extraRoutePoints = extraRoutePolylines.flatMap((encoded) => decodePolyline(encoded));
+  const allViewportPoints = [...routePoints, ...extraRoutePoints];
   const viewport = computeStaticMapViewport(
-    routePoints.length >= 2
-      ? routePoints
+    allViewportPoints.length >= 2
+      ? allViewportPoints
       : markerSource.map((s) => ({ lat: Number(s.lat), lng: Number(s.lng) })),
     STATIC_MAP_W,
     STATIC_MAP_H
@@ -1310,7 +1385,7 @@ async function loadMapImage(
   const url = `${baseUrl}&key=${apiKey}`;
   const baseDataUrl = await fetchStaticMapDataUrl(url);
   if (!baseDataUrl) return null;
-  if (routePoints.length < 2) return baseDataUrl;
+  if (routePoints.length < 2 && extraRoutePoints.length < 2) return baseDataUrl;
   try {
     const mapImage = await new Promise<HTMLImageElement>((resolve, reject) => {
       const node = new Image();
@@ -1346,12 +1421,26 @@ async function loadMapImage(
       }
       ctx.stroke();
     };
+    const drawExtraRoute = (points: Array<{ lat: number; lng: number }>) => {
+      if (points.length < 2) return;
+      ctx.strokeStyle = "#7c3aed";
+      ctx.lineWidth = 4;
+      ctx.setLineDash([10, 6]);
+      ctx.beginPath();
+      points.forEach((point, index) => {
+        const pos = toPx(point);
+        if (index === 0) ctx.moveTo(pos.x, pos.y); else ctx.lineTo(pos.x, pos.y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
     if (asOverviewChapter) {
       drawRoute(ROUTE_LINE_HALO, 8);
       drawRoute(ROUTE_LINE, 4.5);
     } else {
-      drawRoute("#ff0000", 3);
+      drawRoute("#ff0000", 6);
     }
+    extraRoutePolylines.forEach((encoded) => drawExtraRoute(decodePolyline(encoded)));
     drawNumberedRouteMarkers(ctx, valid, toPx);
     return canvas.toDataURL("image/png", 0.95);
   } catch {
@@ -1807,22 +1896,28 @@ function buildOverviewRouteStops(trip: Trip): RouteStop[] {
     ? trip.routes.route.stops
     : trip.stops
   ).filter((s) => s.name.trim());
+  // Hotel metadata can be stored on the canonical trip stop while an older
+  // saved route contains only the geocoded route chain. Keep missing hotels
+  // visible on the overview instead of silently dropping their marker.
+  const seenIds = new Set(routeStops.map((s) => s.id));
+  const missingHotels = trip.stops.filter((s) => s.isHotel && s.name.trim() && !seenIds.has(s.id));
+  const completeRouteStops = [...routeStops, ...missingHotels];
   const viaPoints = (trip.routes?.route?.viaPoints || []).filter(
     (vp) => Number.isFinite(vp.lat) && Number.isFinite(vp.lng)
   );
-  if (viaPoints.length === 0) return routeStops;
+  if (viaPoints.length === 0) return completeRouteStops;
 
   const viaByStop = new Map<string, Array<{ id: string; lat: number; lng: number }>>();
   for (let i = 0; i < viaPoints.length; i++) {
     const vp = viaPoints[i];
-    const key = vp.afterStopId || routeStops[0]?.id || "start";
+    const key = vp.afterStopId || completeRouteStops[0]?.id || "start";
     const arr = viaByStop.get(key) || [];
     arr.push({ id: vp.id || `via_${i}`, lat: vp.lat, lng: vp.lng });
     viaByStop.set(key, arr);
   }
 
   const merged: RouteStop[] = [];
-  for (const stop of routeStops) {
+  for (const stop of completeRouteStops) {
     merged.push(stop);
     const list = viaByStop.get(stop.id) || [];
     for (const vp of list) {
@@ -1857,7 +1952,7 @@ function buildOverviewRouteByNames(mainStops: RouteStop[]): { origin: string; de
   };
 }
 
-function buildOverviewMapCacheKey(stops: RouteStop[], legend: string[], routeSeed?: string): string {
+function buildOverviewMapCacheKey(stops: RouteStop[], legend: string[], routeSeed?: string, extraRoutes: string[] = []): string {
   const payload = JSON.stringify({
     stops: stops.map((s) => ({
       name: extractCity(s.name),
@@ -1868,6 +1963,7 @@ function buildOverviewMapCacheKey(stops: RouteStop[], legend: string[], routeSee
     })),
     legend,
     routeSeed: routeSeed || "",
+    extraRoutes,
   });
   return `${OVERVIEW_MAP_CACHE_PREFIX}${hashString(payload)}`;
 }
@@ -2555,6 +2651,9 @@ export async function prewarmOverviewMapForPdf(trip: Trip, googleApiKey?: string
   const overviewMarkerStops = buildOverviewMarkerStops(mainStops);
   const overviewRouteByNames = buildOverviewRouteByNames(mainStops);
   const preferredPolyline = getPreferredOverviewPolyline(trip);
+  const dayTripPolylines = (trip.dayTrips || [])
+    .filter((dayTrip) => dayTrip.includeInReport !== false && dayTrip.type !== "hike" && dayTrip.routeInfo?.overviewPolyline)
+    .map((dayTrip) => dayTrip.routeInfo!.overviewPolyline!);
   const cacheKey = buildOverviewMapCacheKey(mainStops, legend, preferredPolyline);
   const cached = readOverviewMapCache(cacheKey);
   if (cached) return cached;
@@ -2564,10 +2663,11 @@ export async function prewarmOverviewMapForPdf(trip: Trip, googleApiKey?: string
     overviewRouteByNames || undefined,
     undefined,
     preferredPolyline || undefined,
-    overviewHotelMarkerStops.length > 0 ? overviewHotelMarkerStops : overviewMarkerStops,
+    overviewMarkerStops,
     labelByCityKey,
     false,
     true,
+    dayTripPolylines,
   );
   if (mapData) {
     writeOverviewMapCache(cacheKey, mapData);
@@ -2584,6 +2684,7 @@ async function renderPdfPlaceCard(
   pdfWiki: PdfWikiConfig,
   onNewPage: () => void,
   tripId?: string,
+  activities: PlannedActivity[] = [],
 ): Promise<number> {
   if (y > PAGE_H - 280) {
     doc.addPage();
@@ -2679,7 +2780,7 @@ async function renderPdfPlaceCard(
   }
 
   const textBeside = embeddedImage && photoW <= CONTENT_W * 0.62;
-  const textX = textBeside ? M + photoW + 10 : M;
+  const textX = textBeside ? M + photoW + 24 : M;
   const textW = textBeside ? RIGHT - textX : CONTENT_W;
   const textY = textBeside ? y : y + blockH + 8;
   const textLines = buildSentenceExcerpt(doc, rawText, textW, textBeside ? 8 : 6);
@@ -2693,12 +2794,57 @@ async function renderPdfPlaceCard(
   doc.setFontSize(9);
   setColor(doc, BLACK);
   if (textLines.length > 0) {
-    doc.text(textLines, textX, textY + 9, { maxWidth: textW, align: "justify" });
+    doc.text(textLines, textX, textY + 9, { maxWidth: textW });
   } else if (!embeddedImage && blockH < 8) {
     blockH = Math.max(blockH, 8);
   }
   if (blockH < 4) blockH = 4;
   return y + blockH + 22;
+}
+
+async function renderPdfActivityCard(
+  doc: jsPDF,
+  activity: PlannedActivity,
+  y: number,
+  onNewPage: () => void,
+): Promise<number> {
+  if (y > PAGE_H - 90) {
+    doc.addPage();
+    onNewPage();
+    y = M;
+  }
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9);
+  setColor(doc, BLACK);
+  const meta = [activity.time, activity.duration, activity.category].filter(Boolean).join(" · ");
+  doc.text(`${activity.title || "Aktivität"}${meta ? ` (${meta})` : ""}`, M, y);
+  y += 13;
+  const top = y;
+  let photo: string | null = null;
+  const photoW = 148;
+  let photoH = 112;
+  if (activity.photoDataUrl) {
+    try {
+      photo = await loadImageAsDataURL(activity.photoDataUrl);
+      if (photo) {
+        const props = doc.getImageProperties(photo);
+        const aspect = props.width && props.height ? props.width / props.height : 1.32;
+        photoH = Math.min(168, photoW / aspect);
+      }
+    } catch { /* optional photo */ }
+  }
+  const textX = photo ? M + photoW + 24 : M;
+  const textW = photo ? RIGHT - textX : CONTENT_W;
+  const lines = activity.description?.trim() ? splitTextLines(doc, activity.description.trim(), textW) : [];
+  if (photo) {
+    try { doc.addImage(photo, dataUrlFormat(photo), M, top, photoW, photoH); } catch { photo = null; }
+  }
+  if (lines.length > 0) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.5);
+    doc.text(lines, textX, top + 9, { maxWidth: textW });
+  }
+  return top + Math.max(photo ? photoH : 0, lines.length * 10) + 14;
 }
 
 export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
@@ -2720,7 +2866,6 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
   type TocPagePatch = { page: number; y: number; pageLabel: string };
   const tocPagePatches: TocPagePatch[] = [];
   const hotelStops = collectAllHotelStops(trip);
-  const aiDiscoveriesByEtappe = collectAiDiscoveriesByEtappe(trip);
   const discoveryInfoCache = new Map<string, { text?: string; photo?: string }>();
   const overviewHotelLegend: string[] = [];
   const overviewHotelLabelByCityKey = new Map<string, string>();
@@ -2737,7 +2882,53 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
   const etappeStopsByIndex: RouteStop[][] = etappen.map((et) =>
     enrichEtappeStopsFromLegChain(et, getEtappeStopsForMap(et, allStops), allStops),
   );
+  const aiDiscoveriesByEtappe = collectAiDiscoveriesByEtappe(trip, etappen, etappeStopsByIndex);
   const routeBriefsByEtappe = collectRouteBriefsByEtappe(trip, etappen, etappeStopsByIndex);
+  // Eine Ortsinfo darf im gesamten PDF nur einmal erscheinen, auch wenn alte
+  // Reisen denselben POI mehrfach mit einer anderen Kategorie gespeichert haben.
+  const globalPdfPlaceSeen = new Set<string>();
+  for (const grouped of [routeBriefsByEtappe, aiDiscoveriesByEtappe]) {
+    for (const index of [...grouped.keys()].sort((a, b) => a - b)) {
+      const unique = (grouped.get(index) || []).filter((stop) => {
+        const key = normalizePdfPlaceIdentity(stop.name);
+        if (!key || globalPdfPlaceSeen.has(key) || [...globalPdfPlaceSeen].some((seen) => placeKeysSoftMatch(seen, key))) return false;
+        globalPdfPlaceSeen.add(key);
+        return true;
+      });
+      grouped.set(index, unique);
+    }
+  }
+  // Die Etappenfolge ist nicht identisch mit der Tagesfolge: Hotelnächte
+  // überspringen Aufenthaltstage, die Rückreise beginnt erst nach dem Check-out.
+  const etappeDayIndex = new Map<number, number>();
+  let nextEtappeDay = 0;
+  for (let etappeIndex = 0; etappeIndex < etappen.length; etappeIndex++) {
+    // Die letzte Etappe ist die Rückreise und gehört auf den Reise-Endtag.
+    // Sie darf nicht nochmals hinter den Hotelnächten weitergezählt werden.
+    const isFinalReturn = etappeIndex === etappen.length - 1 && !!trip.startDate && !!trip.endDate;
+    if (isFinalReturn) {
+      const start = new Date(`${trip.startDate}T00:00:00`);
+      const end = new Date(`${trip.endDate}T00:00:00`);
+      etappeDayIndex.set(etappeIndex, Math.max(0, Math.round((end.getTime() - start.getTime()) / 86400000)));
+      continue;
+    }
+    etappeDayIndex.set(etappeIndex, nextEtappeDay);
+    const destinationHotel = [...(etappeStopsByIndex[etappeIndex] || [])].reverse().find((stop) => stop.isHotel);
+    const nights = Math.max(0, Number(destinationHotel?.hotelNights) || 0);
+    nextEtappeDay += Math.max(1, nights || 1);
+  }
+  const plannedActivities = (trip.activities || []).filter((a) => a.includeInReport !== false && a.title.trim());
+  const plannedDayTripSeen = new Set<string>();
+  const plannedDayTrips = (trip.dayTrips || []).filter((d) => {
+    if (d.includeInReport === false || !d.title.trim()) return false;
+    // A duplicated saved draft can have slightly different route metadata;
+    // title + date is the stable identity users see in the PDF.
+    const key = `${normalizeDayTripKey(d.title)}|${normalizeTripDate(d.date)}`;
+    if (plannedDayTripSeen.has(key)) return false;
+    plannedDayTripSeen.add(key);
+    return true;
+  });
+  const dayTripMapData = new Map<string, string | null>();
   const routedSegmentsByIndex: (RoutedSegment[] | null)[] = etappen.map(() => null);
   const encodedRouteByIndex: (string | null)[] = etappen.map(() => null);
 
@@ -2749,10 +2940,13 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     const overviewHotelMarkerStops = buildOverviewHotelMarkerStops(mainStops, hotelStops);
     const overviewRouteByNames = buildOverviewRouteByNames(mainStops);
     const preferredPolyline = getPreferredOverviewPolyline(trip);
+    const dayTripPolylines = (trip.dayTrips || [])
+      .filter((dayTrip) => dayTrip.includeInReport !== false && dayTrip.type !== "hike" && dayTrip.routeInfo?.overviewPolyline)
+      .map((dayTrip) => dayTrip.routeInfo!.overviewPolyline!);
     for (const row of legend) overviewHotelLegend.push(row);
     for (const [k, v] of labelByCityKey.entries()) overviewHotelLabelByCityKey.set(k, v);
     if (exportOpts.overviewMap) {
-      const overviewCacheKey = buildOverviewMapCacheKey(mainStops, overviewHotelLegend, preferredPolyline);
+      const overviewCacheKey = buildOverviewMapCacheKey(mainStops, overviewHotelLegend, preferredPolyline, dayTripPolylines);
       overviewMapData = readOverviewMapCache(overviewCacheKey);
       if (!overviewMapData) {
         overviewMapData = await loadMapImage(
@@ -2761,18 +2955,25 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
           overviewRouteByNames || undefined,
           undefined,
           preferredPolyline || undefined,
-          overviewHotelMarkerStops.length > 0 ? overviewHotelMarkerStops : overviewMarkerStops,
+          overviewMarkerStops,
           overviewHotelLabelByCityKey,
           false,
           true,
+          dayTripPolylines,
         );
         if (overviewMapData) writeOverviewMapCache(overviewCacheKey, overviewMapData);
       }
     }
 
-    for (let i = 0; i < etappen.length; i++) {
-      const et = etappen[i];
-      const etappeStops = etappeStopsByIndex[i] || [];
+    const orderedEtappen = etappen
+      .map((et, index) => ({ et, index }))
+      .sort((a, b) => (etappeDayIndex.get(a.index) ?? a.index) - (etappeDayIndex.get(b.index) ?? b.index));
+    etappeMapData.length = etappen.length;
+    routedSegmentsByIndex.length = etappen.length;
+    encodedRouteByIndex.length = etappen.length;
+    for (let i = 0; i < orderedEtappen.length; i++) {
+      const { et, index: etappeIndex } = orderedEtappen[i];
+      const etappeStops = etappeStopsByIndex[etappeIndex] || [];
       let routedSegments: RoutedSegment[] | null = null;
       let encodedByNames: string | null = null;
       const { origin: originName, destination: destinationName, waypoints: waypointNames } =
@@ -2785,11 +2986,10 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
       if (!routedSegments || routedSegments.length === 0) {
         routedSegments = etappeStops.length >= 2 ? await loadEncodedRoutePathSegments(etappeStops, googleApiKey) : null;
       }
-      routedSegmentsByIndex[i] = routedSegments;
-      encodedRouteByIndex[i] = encodedByNames;
+      routedSegmentsByIndex[etappeIndex] = routedSegments;
+      encodedRouteByIndex[etappeIndex] = encodedByNames;
       if (exportOpts.etappeMaps && originName.trim() && destinationName.trim()) {
-        etappeMapData.push(
-          await loadMapImage(
+        etappeMapData[etappeIndex] = await loadMapImage(
             etappeStops,
             googleApiKey,
             {
@@ -2799,10 +2999,9 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
             },
             routedSegments,
             encodedByNames,
-          ),
-        );
+          );
       } else {
-        etappeMapData.push(null);
+        etappeMapData[etappeIndex] = null;
       }
     }
   }
@@ -2813,7 +3012,11 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
   try {
     logoData = await loadImageAsDataURL("/images/sniffertrek-logo.png");
   } catch { /* ignore */ }
-  const coverPhotoData = trip.pdfCoverPhotoDataUrl || null;
+  // Titelbilder werden nach dem Upload meist als `st:`-Medienreferenz
+  // gespeichert. Für jsPDF muss daraus vor dem Rendern eine echte Data-URL
+  // werden; die UI-Vorschau löst diese Referenz bereits selbst auf.
+  const coverPhotoRef = trip.pdfCoverPhotoDataUrl || null;
+  const coverPhotoData = coverPhotoRef ? await loadImageAsDataURL(coverPhotoRef) : null;
   const coverStyle = trip.pdfCoverPhotoStyle || "belowTitle";
   const coverTitleSize = Math.max(18, Math.min(64, Number(trip.pdfCoverTitleSize) || 32));
   const coverDateSize = Math.max(10, Math.min(36, Number(trip.pdfCoverDateSize) || 14));
@@ -3143,20 +3346,24 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
 
     const COL_GAP = 30;
     const colW = (CONTENT_W - COL_GAP) / 2;
-    const half = Math.ceil(etappen.length / 2);
+    const orderedEtappen = etappen
+      .map((et, index) => ({ et, index }))
+      .sort((a, b) => (etappeDayIndex.get(a.index) ?? a.index) - (etappeDayIndex.get(b.index) ?? b.index));
+    const half = Math.ceil(orderedEtappen.length / 2);
     const col0X = M;
     const col1X = M + colW + COL_GAP;
     let col0Y = y;
     let col1Y = y;
 
-    for (let i = 0; i < etappen.length; i++) {
-      const et = etappen[i];
+    for (let i = 0; i < orderedEtappen.length; i++) {
+      const { et, index: etappeIndex } = orderedEtappen[i];
       const isLeft = i < half;
       const colX = isLeft ? col0X : col1X;
       const colY = isLeft ? col0Y : col1Y;
 
       doc.setFont("helvetica", "bold");
-      const tagLabel = `Tag ${i + 1}:`;
+      const dayIndex = etappeDayIndex.get(etappeIndex) ?? i;
+      const tagLabel = `Tag ${dayIndex + 1}:`;
       doc.text(tagLabel, colX, colY);
 
       doc.setFont("helvetica", "normal");
@@ -3256,6 +3463,8 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
   }
   }
 
+  const dayTocPatches: Array<{ day: number; page: number; y: number }> = [];
+
   // =====================================================================
   // PAGE 5 — Inhaltsverzeichnis
   // =====================================================================
@@ -3309,11 +3518,18 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
   doc.line(M, y, RIGHT, y);
   y += 10;
 
-  // Day entries
+  // Day entries: include stay days and day trips, not just driving etappes.
   const dayPageStart = pageNumber + 1;
-
-  for (let i = 0; i < etappen.length; i++) {
-    const et = etappen[i];
+  let tocDayCount = etappen.length;
+  if (trip.startDate && trip.endDate) {
+    let cursor = trip.startDate;
+    let guard = 0;
+    while (cursor < trip.endDate && guard < 366) { cursor = addDaysISO(cursor, 1); guard++; }
+    tocDayCount = Math.max(tocDayCount, guard + 1);
+  }
+  for (let i = 0; i < tocDayCount; i++) {
+    const activeIndex = [...etappeDayIndex.entries()].find(([, dayIndex]) => dayIndex === i)?.[0];
+    const et = activeIndex != null ? etappen[activeIndex] : undefined;
     if (y > PAGE_H - 60) {
       doc.addPage();
       pageNumber++;
@@ -3328,25 +3544,50 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
       dayLabel = `Tag ${i + 1}`;
     }
 
-    const routeLabel = `${dayLabel}    ${formatEtappeRouteLabel(et.from, et.to)}`;
-    const kmLabel = `${et.distanceKm} km`;
-    const pageLabel = `${dayPageStart + i}`;
-
+    const dayDate = trip.startDate ? addDaysISO(trip.startDate, i) : "";
+    const dayTrips = plannedDayTrips.filter((dayTrip) => normalizeTripDate(dayTrip.date) === dayDate);
+    const placeLabel = et ? formatEtappeRouteLabel(et.from, et.to) : (dayTrips[0]?.title ? `Tagesplanung · ${dayTrips[0].title}` : "Aufenthalt");
+    const routeLabel = `${dayLabel}    ${placeLabel}`;
+    const kmLabel = et ? `${et.distanceKm} km` : "";
+    const tocRowY = y;
     setColor(doc, BLACK);
-    drawTocRow(routeLabel, kmLabel, pageLabel);
+    drawTocRow(routeLabel, kmLabel, "", false);
+    dayTocPatches.push({ day: i, page: doc.getNumberOfPages(), y: tocRowY });
   }
   }
 
   // =====================================================================
   // PAGE 5+ — Tag für Tag
   // =====================================================================
-  for (let i = 0; i < etappen.length; i++) {
-    const pct = 50 + Math.round((i / Math.max(etappen.length, 1)) * 45);
+  const renderedPdfPlaceKeys = new Set<string>();
+  const dayActualPages = new Map<number, number>();
+  let dayCount = etappen.length;
+  if (trip.startDate && trip.endDate) {
+    let cursor = trip.startDate;
+    let guard = 0;
+    while (cursor < trip.endDate && guard < 366) {
+      cursor = addDaysISO(cursor, 1);
+      guard++;
+    }
+    dayCount = Math.max(dayCount, guard + 1);
+  }
+  for (let i = 0; i < dayCount; i++) {
+    const pct = 50 + Math.round((i / Math.max(dayCount, 1)) * 45);
     progress(pct, `Tag ${i + 1} von ${etappen.length}...`);
 
-    const et = etappen[i];
+    const activeEtappeIndex = [...etappeDayIndex.entries()].find(([, dayIndex]) => dayIndex === i)?.[0];
+    const et = activeEtappeIndex != null ? etappen[activeEtappeIndex] : {
+      index: i,
+      label: `Tag ${i + 1}`,
+      from: "Aufenthalt",
+      to: "Aufenthalt",
+      legs: [],
+      distanceKm: 0,
+      durationFormatted: "0:00 h",
+    };
     doc.addPage();
     pageNumber++;
+    dayActualPages.set(i, pageNumber);
     y = M;
 
     // Day header
@@ -3374,12 +3615,20 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     doc.line(M, y, RIGHT, y);
     y += 15;
 
-    const etappeStopsForDay = etappeStopsByIndex[i] || [];
+    const etappeStopsForDay = activeEtappeIndex != null ? (etappeStopsByIndex[activeEtappeIndex] || []) : [];
+    const dayDate = trip.startDate ? addDaysISO(trip.startDate, i) : "";
     const matchedHotel = findLodgingForEtappe(et, hotelStops, etappeStopsForDay);
+    const stayHotel = !matchedHotel && dayDate
+      ? hotelStops.find((hotel, hotelIndex) => {
+          const dates = getHotelDates(hotel, hotelIndex, hotelStops, trip.startDate);
+          return dates.checkIn && dayDate >= dates.checkIn && dayDate < dates.checkOut;
+        })
+      : undefined;
+    const displayHotel = matchedHotel || stayHotel;
     const hasHotelBlock =
-      !!matchedHotel || et.hotelBooked !== undefined || !!et.hotelName;
-    const isBooked = matchedHotel
-      ? stopHasLodgingBooking(matchedHotel)
+      !!displayHotel || et.hotelBooked !== undefined || !!et.hotelName;
+    const isBooked = displayHotel
+      ? stopHasLodgingBooking(displayHotel)
       : !!et.hotelBooked;
 
     const mapRowH = 170;
@@ -3388,11 +3637,12 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     const rowTopY = y;
     let rowBottom = rowTopY;
 
-    if (exportOpts.etappeMaps && etappeMapData[i]) {
+    const mapDataIndex = activeEtappeIndex ?? i;
+    if (exportOpts.etappeMaps && etappeMapData[mapDataIndex]) {
       try {
-        const aspect = await getDataUrlAspect(etappeMapData[i]!);
+        const aspect = await getDataUrlAspect(etappeMapData[mapDataIndex]!);
         const mapW = aspect ? Math.min(mapColW, mapRowH * aspect) : mapColW;
-        doc.addImage(etappeMapData[i]!, "PNG", M, rowTopY, mapW, mapRowH);
+        doc.addImage(etappeMapData[mapDataIndex]!, "PNG", M, rowTopY, mapW, mapRowH);
         rowBottom = rowTopY + mapRowH;
       } catch {
         /* ignore */
@@ -3400,11 +3650,11 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     }
 
     if (hasHotelBlock) {
-      const hotelX = exportOpts.etappeMaps && etappeMapData[i] ? M + mapColW + 14 : M;
-      const hotelW = exportOpts.etappeMaps && etappeMapData[i] ? hotelColW : CONTENT_W;
+      const hotelX = exportOpts.etappeMaps && etappeMapData[mapDataIndex] ? M + mapColW + 14 : M;
+      const hotelW = exportOpts.etappeMaps && etappeMapData[mapDataIndex] ? hotelColW : CONTENT_W;
       drawHotelTabPanel(doc, hotelX, rowTopY, hotelW, mapRowH, {
         isBooked,
-        matchedHotel,
+        matchedHotel: displayHotel,
         et,
         hotelStops,
         trip,
@@ -3414,12 +3664,13 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
 
     y = rowBottom + 30;
 
-    const briefsForDay = exportOpts.stopBriefs ? routeBriefsByEtappe.get(i) || [] : [];
-    const discoveries = exportOpts.entdeckenHighlights ? aiDiscoveriesByEtappe.get(i) || [] : [];
-    const selectedManualPhotos = trip.pdfPhotosByEtappe?.[String(i)] || [];
-    const photoPlacement: PdfPhotoPlacement = trip.pdfPhotoPlacementByEtappe?.[String(i)] || "afterEntdecken";
-    const photoLayout: PdfPhotoLayout = trip.pdfPhotoLayoutByEtappe?.[String(i)] || "auto";
-    const photoTargetPages = trip.pdfPhotoPagesByEtappe?.[String(i)] || 1;
+    const etappeDataIndex = activeEtappeIndex ?? i;
+    const briefsForDay = exportOpts.stopBriefs && activeEtappeIndex != null ? routeBriefsByEtappe.get(activeEtappeIndex) || [] : [];
+    const discoveries = exportOpts.entdeckenHighlights && activeEtappeIndex != null ? aiDiscoveriesByEtappe.get(activeEtappeIndex) || [] : [];
+    const selectedManualPhotos = trip.pdfPhotosByEtappe?.[String(etappeDataIndex)] || [];
+    const photoPlacement: PdfPhotoPlacement = trip.pdfPhotoPlacementByEtappe?.[String(etappeDataIndex)] || "afterEntdecken";
+    const photoLayout: PdfPhotoLayout = trip.pdfPhotoLayoutByEtappe?.[String(etappeDataIndex)] || "auto";
+    const photoTargetPages = trip.pdfPhotoPagesByEtappe?.[String(etappeDataIndex)] || 1;
     let renderedManualPhotoPage = false;
     const renderManualPhotoPageIfNeeded = async (target: PdfPhotoPlacement) => {
       if (renderedManualPhotoPage || photoPlacement !== target || selectedManualPhotos.length === 0) return;
@@ -3429,14 +3680,14 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
         selectedManualPhotos,
         photoLayout,
         photoTargetPages,
-        trip.pdfPhotoCaptionsByEtappe?.[String(i)],
+        trip.pdfPhotoCaptionsByEtappe?.[String(etappeDataIndex)],
       );
       const afterPages = doc.getNumberOfPages();
       pageNumber += Math.max(0, afterPages - beforePages);
       renderedManualPhotoPage = true;
     };
 
-    const segmentRows = buildSegmentRows(et, etappeStopsForDay, routedSegmentsByIndex[i]);
+    const segmentRows = buildSegmentRows(et, etappeStopsForDay, activeEtappeIndex != null ? routedSegmentsByIndex[activeEtappeIndex] : null);
     if (exportOpts.teilstrecken && segmentRows.length > 0) {
       if (y > PAGE_H - 120) {
         doc.addPage();
@@ -3502,13 +3753,17 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     await renderManualPhotoPageIfNeeded("afterTeilstrecken");
 
     const mergedPlaces = mergeEtappePlaceStops(briefsForDay, discoveries);
+    const activitiesForDay = plannedActivities.filter((a) => normalizeTripDate(a.date) === dayDate);
     const briefIds = new Set(briefsForDay.map((s) => s.id));
-    const placesOnRoute = mergedPlaces.filter((p) => {
+    const placesOnRoute = orderPlaceStopsByRoute(mergedPlaces.filter((p) => {
+      const canonical = normalizePdfPlaceIdentity(p.name);
+      if (renderedPdfPlaceKeys.has(canonical)) return false;
       // Explizit für Ortsinfo/PDF markiert → immer anzeigen (auch wenn Übernachtung/Hotel).
       if (briefIds.has(p.id)) return true;
       if (p.isHotel) return false;
       return filterPlacesToEtappeDay([p], et, etappeStopsForDay, i).length > 0;
-    });
+    }), etappeStopsForDay);
+    placesOnRoute.forEach((place) => renderedPdfPlaceKeys.add(normalizePdfPlaceIdentity(place.name)));
     if (placesOnRoute.length > 0) {
       y += 12;
       if (y > PAGE_H - 150) {
@@ -3528,6 +3783,110 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
         }, trip.id);
       }
       y += 4;
+    }
+
+    if (activitiesForDay.length > 0) {
+      if (y > PAGE_H - 70) {
+        doc.addPage();
+        pageNumber++;
+        y = M;
+      }
+      y += 12;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10);
+      setColor(doc, BLUE);
+      doc.text("Aktivitäten vor Ort", M, y);
+      y += 18;
+      const routeOrder = new Map(allStops.map((stop, index) => [stop.id, index]));
+      const sortedActivities = [...activitiesForDay].sort((a, b) => (routeOrder.get(a.stopId) ?? 9999) - (routeOrder.get(b.stopId) ?? 9999));
+      for (const activity of sortedActivities) {
+        y = await renderPdfActivityCard(doc, activity, y, () => { pageNumber++; });
+      }
+    }
+
+    const dayTripsForDay = plannedDayTrips.filter((d) => normalizeTripDate(d.date) === dayDate);
+    if (dayTripsForDay.length > 0) {
+      if (y > PAGE_H - 150) {
+        doc.addPage();
+        pageNumber++;
+        y = M;
+      }
+      y += 10;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10);
+      setColor(doc, BLUE);
+      doc.text("Tagesausflüge ab Hotel", M, y);
+      y += 16;
+      for (const dayTrip of dayTripsForDay) {
+        if (y > PAGE_H - 90) {
+          doc.addPage();
+          pageNumber++;
+          y = M;
+        }
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9);
+        setColor(doc, BLACK);
+        doc.text(cleanPdfText(dayTrip.title), M, y);
+        y += 12;
+        if (dayTrip.seasonalRouteConfirmed) {
+          doc.setFont("helvetica", "italic");
+          doc.setFontSize(8);
+          setColor(doc, GRAY);
+          doc.text("Saisonroute gemäss Google Maps bestätigt; mögliche Wintersperre beachten.", M, y);
+          y += 11;
+        }
+        const dayTripStops = dayTrip.routeStops && dayTrip.routeStops.length > 0
+          ? dayTrip.routeStops
+          : [];
+        if (dayTrip.routeInfo) {
+          doc.setFont("helvetica", "normal");
+          setColor(doc, GRAY);
+          doc.text(`${dayTrip.routeInfo.distance} · ${dayTrip.routeInfo.duration}`, M, y);
+          y += 12;
+        }
+        if (googleApiKey && dayTripStops.length >= 2 && !dayTripMapData.has(dayTrip.id)) {
+          const named = dayTripStops.map((s) => s.name.trim()).filter(Boolean);
+          const map = named.length >= 2
+            ? await loadMapImage(dayTripStops, googleApiKey, { origin: named[0], destination: named[named.length - 1], waypoints: named.slice(1, -1).slice(0, 23) }, null, dayTrip.routeInfo?.overviewPolyline || null)
+            : null;
+          dayTripMapData.set(dayTrip.id, map);
+        }
+        const dayTripMap = dayTripMapData.get(dayTrip.id);
+        if (dayTripMap) {
+          if (y > PAGE_H - 190) { doc.addPage(); pageNumber++; y = M; }
+          const dayTripAspect = await getDataUrlAspect(dayTripMap);
+          const dayTripMapW = CONTENT_W;
+          const dayTripMapH = Math.min(190, dayTripAspect ? dayTripMapW / dayTripAspect : 150);
+          doc.addImage(dayTripMap, dataUrlFormat(dayTripMap), M, y, dayTripMapW, dayTripMapH);
+          y += dayTripMapH + 10;
+        }
+        if (dayTrip.stops && dayTrip.stops.length > 0) {
+          doc.setFont("helvetica", "normal");
+          setColor(doc, GRAY);
+          doc.text(cleanPdfText(dayTrip.stops.join(" → ")), M, y);
+          y += 12;
+        }
+        if (dayTrip.route?.trim()) {
+          doc.setFont("helvetica", "normal");
+          setColor(doc, GRAY);
+          doc.text(cleanPdfText(dayTrip.route), M, y);
+          y += 12;
+        }
+        if (dayTrip.notes?.trim()) {
+          doc.setFont("helvetica", "normal");
+          setColor(doc, BLACK);
+          for (const line of splitTextLines(doc, cleanPdfText(dayTrip.notes), CONTENT_W)) {
+            if (y > PAGE_H - 40) {
+              doc.addPage();
+              pageNumber++;
+              y = M;
+            }
+            doc.text(line, M, y);
+            y += 11;
+          }
+        }
+        y += 6;
+      }
     }
 
     await renderManualPhotoPageIfNeeded("afterEntdecken");
@@ -3560,6 +3919,18 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
       }
     }
 
+  }
+
+  // Inhaltsverzeichnis erst nach dem Rendern patchen, da Ortsinfos, Fotos und
+  // Tagesausflüge zusätzliche Seiten erzeugen können.
+  for (const patch of dayTocPatches) {
+    const actualPage = dayActualPages.get(patch.day);
+    if (!actualPage) continue;
+    doc.setPage(patch.page);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(10);
+    setColor(doc, BLACK);
+    doc.text(String(actualPage), PAGE_W - M, patch.y, { align: "right" });
   }
 
   // Add page numbers + footer to all pages

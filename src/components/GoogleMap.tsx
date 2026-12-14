@@ -15,6 +15,7 @@ import {
   placeResultToPopupData,
   type PlaceInfoLabels,
 } from "@/lib/googlePlaceInfoWindow";
+import { resolveBestStopInsertIndex } from "@/lib/routeInsertIndex";
 
 const GOOGLE_MAPS_KEY = "AIzaSyDTcV42T-ZkriZOB8RtNZMtGR8gZq3Izi0";
 
@@ -41,17 +42,42 @@ export type MapHighlightPoi = {
   rating?: number;
 };
 
+export type EvChargerMapPoi = {
+  id: number;
+  name: string;
+  operator: string;
+  maxKw: number;
+  lat: number;
+  lng: number;
+  town?: string;
+};
+
 const EMPTY_BUCKET_POIS: MapHighlightPoi[] = [];
+const EMPTY_EV_CHARGERS: EvChargerMapPoi[] = [];
+
+function escapeEvHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 interface GoogleMapProps {
   stops: RouteStop[];
   viaPoints?: ViaPoint[];
   travelMode: string;
+  /** Optional local departure date/time for traffic and seasonal routing. */
+  departureTime?: string;
   optimize?: boolean;
   bucketListPois?: MapHighlightPoi[];
   showBucketListOnMap?: boolean;
   fitBucketMarkers?: boolean;
   onToggleBucketListOnMap?: () => void;
+  evChargerPois?: EvChargerMapPoi[];
+  showEvChargersOnMap?: boolean;
+  onToggleEvChargersOnMap?: () => void;
+  onAddEvChargerAsStop?: (poi: EvChargerMapPoi) => void;
   onAddToBucketList?: (poi: {
     name: string;
     lat: number;
@@ -69,6 +95,13 @@ interface GoogleMapProps {
   onMapClick?: (placeName: string, lat: number, lng: number, insertAtIndex?: number, photoUrl?: string) => void;
   onViaPointsChange?: (points: ViaPoint[]) => void;
   onRemoveStop?: (stopId: string) => void;
+  /** Keep the user's manual map position after the initial route fit. */
+  preserveViewport?: boolean;
+  manualDraw?: boolean;
+  manualPath?: Array<{ lat: number; lng: number }>;
+  onManualPathChange?: (path: Array<{ lat: number; lng: number }>) => void;
+  onManualPathClear?: () => void;
+  onManualPathUndo?: () => void;
 }
 
 let loadPromise: Promise<void> | null = null;
@@ -100,16 +133,57 @@ function routeSegment(
   destination: string | google.maps.LatLng,
   waypoints: google.maps.DirectionsWaypoint[],
   mode: google.maps.TravelMode,
-  optimizeWaypoints: boolean
+  optimizeWaypoints: boolean,
+  departureTime?: string
 ): Promise<google.maps.DirectionsResult> {
   return new Promise((resolve, reject) => {
+    // Google rejects departure times in the past. Historical trip dates are
+    // still valid for planning/PDF export, so calculate them without a
+    // traffic-time constraint instead of dropping the whole route.
+    const requestedDeparture = departureTime ? new Date(departureTime) : null;
+    const drivingOptions = requestedDeparture && requestedDeparture.getTime() > Date.now()
+      ? { departureTime: requestedDeparture }
+      : undefined;
     service.route(
-      { origin, destination, waypoints, optimizeWaypoints, travelMode: mode },
+      {
+        origin,
+        destination,
+        waypoints,
+        optimizeWaypoints,
+        travelMode: mode,
+        // Ask Google for alternatives where supported. The result selector
+        // below prefers the shortest returned driving route, matching the
+        // shorter Bernina alternative shown in Google Maps.
+        provideRouteAlternatives: true,
+        ...(drivingOptions ? { drivingOptions } : {}),
+      },
       (result, status) => {
         if (status === google.maps.DirectionsStatus.OK && result) {
+          const routes = result.routes || [];
+          if (routes.length > 1) {
+            const shortest = routes.reduce((best: any, candidate: any) => {
+              const distance = (candidate.legs || []).reduce((sum: number, leg: any) => sum + (leg.distance?.value || 0), 0);
+              const bestDistance = (best.legs || []).reduce((sum: number, leg: any) => sum + (leg.distance?.value || 0), 0);
+              return distance < bestDistance ? candidate : best;
+            }, routes[0]);
+            resolve({ ...result, routes: [shortest, ...routes.filter((route: any) => route !== shortest)] });
+            return;
+          }
           resolve(result);
         } else {
-          reject(status);
+          // Google may reject alternatives for waypoint requests. Retry the
+          // same route without alternatives so ordinary route planning keeps
+          // working; when alternatives are supported the shortest one above
+          // is selected first.
+          if (status === google.maps.DirectionsStatus.INVALID_REQUEST) {
+            service.route(
+              { origin, destination, waypoints, optimizeWaypoints, travelMode: mode, ...(drivingOptions ? { drivingOptions } : {}) },
+              (fallbackResult, fallbackStatus) => {
+                if (fallbackStatus === google.maps.DirectionsStatus.OK && fallbackResult) resolve(fallbackResult);
+                else reject(fallbackStatus || status);
+              },
+            );
+          } else reject(status);
         }
       }
     );
@@ -143,11 +217,16 @@ export default function GoogleMap({
   stops,
   viaPoints = [],
   travelMode,
+  departureTime,
   optimize = false,
   bucketListPois = EMPTY_BUCKET_POIS,
   showBucketListOnMap = false,
   fitBucketMarkers = false,
   onToggleBucketListOnMap,
+  evChargerPois = EMPTY_EV_CHARGERS,
+  showEvChargersOnMap = false,
+  onToggleEvChargersOnMap,
+  onAddEvChargerAsStop,
   onAddToBucketList,
   onAddBucketPoiAsStop,
   isInBucketList,
@@ -158,6 +237,12 @@ export default function GoogleMap({
   onMapClick,
   onViaPointsChange,
   onRemoveStop,
+  preserveViewport = false,
+  manualDraw = false,
+  manualPath = [],
+  onManualPathChange,
+  onManualPathClear,
+  onManualPathUndo,
 }: GoogleMapProps) {
   const tm = useTranslations("map");
   const tt = useTranslations("planerTabs");
@@ -205,9 +290,13 @@ export default function GoogleMap({
   const renderers = useRef<google.maps.DirectionsRenderer[]>([]);
   const markers = useRef<google.maps.Marker[]>([]);
   const viaMarkers = useRef<google.maps.Marker[]>([]);
+  const manualPolyline = useRef<google.maps.Polyline | null>(null);
   const bucketListMarkers = useRef<google.maps.Marker[]>([]);
+  const evChargerMarkers = useRef<google.maps.Marker[]>([]);
   const legEndpoints = useRef<{ start: google.maps.LatLng; end: google.maps.LatLng; afterStopIndex: number }[]>([]);
+  const routePathRef = useRef<Array<{ lat: number; lng: number }>>([]);
   const segmentCache = useRef<Map<string, { result: google.maps.DirectionsResult; legs: RouteLegInfo[]; distance: number; duration: number }>>(new Map());
+  const routeViewportKeyRef = useRef<string | null>(null);
   const placePhotoCache = useRef<Map<string, string | null>>(new Map());
   const placeServiceRef = useRef<google.maps.places.PlacesService | null>(null);
   const poiInfoWindowRef = useRef<google.maps.InfoWindow | null>(null);
@@ -227,11 +316,15 @@ export default function GoogleMap({
   const onRemoveStopRef = useRef(onRemoveStop);
   const onAddToBucketListRef = useRef(onAddToBucketList);
   const onAddBucketPoiAsStopRef = useRef(onAddBucketPoiAsStop);
+  const onAddEvChargerAsStopRef = useRef(onAddEvChargerAsStop);
   const isInBucketListRef = useRef(isInBucketList);
   const isInRouteRef = useRef(isInRoute);
   const addModeRef = useRef(addMode);
   const addViaModeRef = useRef(addViaMode);
   const viaPointsRef = useRef(viaPoints);
+  const manualDrawRef = useRef(manualDraw);
+  const manualPathRef = useRef(manualPath);
+  const onManualPathChangeRef = useRef(onManualPathChange);
   onRouteCalculatedRef.current = onRouteCalculated;
   onStopsReorderedRef.current = onStopsReordered;
   onErrorRef.current = onError;
@@ -240,15 +333,24 @@ export default function GoogleMap({
   onRemoveStopRef.current = onRemoveStop;
   onAddToBucketListRef.current = onAddToBucketList;
   onAddBucketPoiAsStopRef.current = onAddBucketPoiAsStop;
+  onAddEvChargerAsStopRef.current = onAddEvChargerAsStop;
   isInBucketListRef.current = isInBucketList;
   isInRouteRef.current = isInRoute;
   addModeRef.current = addMode;
   addViaModeRef.current = addViaMode;
   viaPointsRef.current = viaPoints;
+  manualDrawRef.current = manualDraw;
+  manualPathRef.current = manualPath;
+  onManualPathChangeRef.current = onManualPathChange;
 
   const clearBucketListMarkers = useCallback(() => {
     bucketListMarkers.current.forEach((m) => m.setMap(null));
     bucketListMarkers.current = [];
+  }, []);
+
+  const clearEvChargerMarkers = useCallback(() => {
+    evChargerMarkers.current.forEach((m) => m.setMap(null));
+    evChargerMarkers.current = [];
   }, []);
 
   const clearRenderers = useCallback(() => {
@@ -271,6 +373,12 @@ export default function GoogleMap({
   }, []);
 
   const getBestInsertIndexForPoint = useCallback((clickPt: google.maps.LatLng): number | undefined => {
+    if (stops.length < 2) return undefined;
+    const point = { lat: clickPt.lat(), lng: clickPt.lng() };
+    if (routePathRef.current.length >= 2) {
+      const idx = resolveBestStopInsertIndex(stops, point, routePathRef.current);
+      if (idx > 0 && idx <= stops.length) return idx;
+    }
     let bestInsertIdx: number | undefined;
     if (legEndpoints.current.length > 0) {
       let minDist = Infinity;
@@ -283,7 +391,7 @@ export default function GoogleMap({
       }
     }
     return bestInsertIdx;
-  }, []);
+  }, [stops]);
 
   useEffect(() => {
     if (!GOOGLE_MAPS_KEY || !mapRef.current) return;
@@ -309,6 +417,10 @@ export default function GoogleMap({
 
         map.addListener("click", (e: google.maps.MapMouseEvent) => {
           const iconEvent = e as google.maps.IconMouseEvent;
+          if (manualDrawRef.current && e.latLng) {
+            onManualPathChangeRef.current?.([...manualPathRef.current, { lat: e.latLng.lat(), lng: e.latLng.lng() }]);
+            return;
+          }
           if (!addModeRef.current && iconEvent.placeId) {
             iconEvent.stop();
             const placesService = placeServiceRef.current;
@@ -436,6 +548,52 @@ export default function GoogleMap({
     if (s.bookingAddress) return s.bookingAddress;
     return s.name;
   }, []);
+
+  useEffect(() => {
+    // Remove the previous drawing before rendering the updated path. Without
+    // this, undo/clear changed the saved array but the old Polyline remained
+    // visible on the map.
+    manualPolyline.current?.setMap(null);
+    manualPolyline.current = null;
+    if (!loaded || !mapInstance.current || !manualDraw) {
+      return;
+    }
+    let cancelled = false;
+    const drawPath = async () => {
+      let path: Array<{ lat: number; lng: number }> = manualPath;
+      if (manualPath.length >= 2) {
+        const service = new google.maps.DirectionsService();
+        const routed: Array<{ lat: number; lng: number }> = [];
+        for (let index = 0; index < manualPath.length - 1; index++) {
+          try {
+            const result = await new Promise<google.maps.DirectionsResult>((resolve, reject) => {
+              service.route({
+                origin: manualPath[index],
+                destination: manualPath[index + 1],
+                travelMode: google.maps.TravelMode.WALKING,
+              }, (response, status) => status === google.maps.DirectionsStatus.OK && response ? resolve(response) : reject(status));
+            });
+            const segment = result.routes[0]?.overview_path || [];
+            segment.forEach((point, pointIndex) => {
+              if (index > 0 && pointIndex === 0) return;
+              routed.push({ lat: point.lat(), lng: point.lng() });
+            });
+          } catch {
+            routed.push(manualPath[index], manualPath[index + 1]);
+          }
+        }
+        path = routed;
+      }
+      if (cancelled || !mapInstance.current) return;
+      manualPolyline.current = new google.maps.Polyline({ path, geodesic: false, strokeColor: "#7c3aed", strokeOpacity: 0.9, strokeWeight: 4, map: mapInstance.current });
+    };
+    void drawPath();
+    return () => {
+      cancelled = true;
+      manualPolyline.current?.setMap(null);
+      manualPolyline.current = null;
+    };
+  }, [loaded, manualDraw, manualPath]);
 
   const segmentKey = useCallback((segStops: RouteStop[], tMode: string, segVia: ViaPoint[]): string => {
     const stopPart = segStops.map((s) => {
@@ -567,7 +725,7 @@ export default function GoogleMap({
           }
           const shouldOptimize = optimize && segWaypoints.length >= 2 && segWaypoints.length <= MAX_WAYPOINTS && segVia.length === 0;
 
-          result = await routeSegment(service, segOrigin, segDest, segWaypoints, mode, shouldOptimize);
+          result = await routeSegment(service, segOrigin, segDest, segWaypoints, mode, shouldOptimize, departureTime);
           apiCalls++;
 
           if (shouldOptimize && result.routes[0]?.waypoint_order && seg.length > 3) {
@@ -694,27 +852,27 @@ export default function GoogleMap({
       console.log(`[Route] OK: ${etappenStops.length} Etappen, ${apiCalls} API-Aufrufe, ${segmentCache.current.size - apiCalls} aus Cache`);
       setRouteStatus(null);
 
+      const routePath: Array<{ lat: number; lng: number }> = [];
+      for (const leg of allLegs) {
+        for (const step of leg.steps || []) {
+          for (const p of step.path || []) {
+            const rawLat = typeof p.lat === "function" ? p.lat() : p.lat;
+            const rawLng = typeof p.lng === "function" ? p.lng() : p.lng;
+            const lat = Number(rawLat);
+            const lng = Number(rawLng);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+            routePath.push({ lat, lng });
+          }
+        }
+      }
+      routePathRef.current = routePath;
+
       onRouteCalculatedRef.current?.({
         distance: formatDistance(totalDistance),
         duration: formatDuration(totalDuration),
         stops: waypointStops.length,
         legs: allLegInfos,
-        overviewPolyline: (() => {
-          const routePath: Array<{ lat: number; lng: number }> = [];
-          for (const leg of allLegs) {
-            for (const step of leg.steps || []) {
-              for (const p of step.path || []) {
-                const rawLat = typeof p.lat === "function" ? p.lat() : p.lat;
-                const rawLng = typeof p.lng === "function" ? p.lng() : p.lng;
-                const lat = Number(rawLat);
-                const lng = Number(rawLng);
-                if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-                routePath.push({ lat, lng });
-              }
-            }
-          }
-          return routePath.length > 1 ? encodePolyline(routePath) : undefined;
-        })(),
+        overviewPolyline: routePath.length > 1 ? encodePolyline(routePath) : undefined,
       });
 
       // Build correctly ordered stop list from etappen
@@ -803,6 +961,7 @@ export default function GoogleMap({
           return `<div style="font-family:system-ui;padding:4px 2px;min-width:140px"><div style="font-size:13px;font-weight:600;color:#1f2937">${s.name}</div><span style="display:inline-block;margin-top:3px;padding:1px 8px;font-size:9px;font-weight:600;color:white;background:${typeBadgeColor};border-radius:10px;letter-spacing:.3px">${typeLabel}</span>${hotelInfo}${safePhoto}${removeBtn}</div>`;
         };
 
+        const orderedStopPositions: google.maps.LatLng[] = [];
         for (let i = 0; i < allOrderedStops.length; i++) {
           const s = allOrderedStops[i];
           const loc = stopLocation(s);
@@ -818,8 +977,20 @@ export default function GoogleMap({
             pos = allLegs[allLegs.length - 1]?.end_location;
           }
           if (!pos) continue;
+          orderedStopPositions.push(pos);
 
-          const label = i === 0 ? "A" : i === allOrderedStops.length - 1 ? "B" : String(i);
+          const listIdx = stops.findIndex((x) => x.id === s.id);
+          const waypointNum = stops
+            .slice(0, listIdx + 1)
+            .filter((x) => x.type === "stop" && x.name.trim() !== "").length;
+          const label =
+            s.type === "start"
+              ? "A"
+              : s.type === "end"
+                ? "B"
+                : s.name.trim()
+                  ? String(waypointNum || listIdx)
+                  : "·";
           const color = i === 0 ? "#3b82f6"
             : i === allOrderedStops.length - 1 ? "#ef4444"
             : s.isHotel && s.bookingConfirmation ? "#22c55e"
@@ -862,16 +1033,14 @@ export default function GoogleMap({
           markers.current.push(marker);
         }
 
-        // Store leg endpoints for click-to-add
-        for (let li = 0; li < allLegs.length && li < allOrderedStops.length - 1; li++) {
-          if (allLegs[li]?.start_location && allLegs[li]?.end_location) {
-            const idx = stops.indexOf(allOrderedStops[li]);
-            legEndpoints.current.push({
-              start: allLegs[li].start_location,
-              end: allLegs[li].end_location,
-              afterStopIndex: idx >= 0 ? idx : li,
-            });
-          }
+        legEndpoints.current = [];
+        for (let si = 0; si < orderedStopPositions.length - 1; si++) {
+          const idx = stops.indexOf(allOrderedStops[si]);
+          legEndpoints.current.push({
+            start: orderedStopPositions[si],
+            end: orderedStopPositions[si + 1],
+            afterStopIndex: idx >= 0 ? idx : si,
+          });
         }
 
         // Show current shaping points (Durchfahrtspunkte) as draggable helper markers.
@@ -923,7 +1092,9 @@ export default function GoogleMap({
           });
         }
 
-        if (markers.current.length > 0) {
+        const viewportKey = segmentKey(filledStops, travelMode, viaPoints);
+        if (markers.current.length > 0 && (!preserveViewport || routeViewportKeyRef.current !== viewportKey)) {
+          routeViewportKeyRef.current = viewportKey;
           const routeBounds = new google.maps.LatLngBounds();
           for (const marker of markers.current) {
             const pos = marker.getPosition();
@@ -956,7 +1127,7 @@ export default function GoogleMap({
     } finally {
       setCalculating(false);
     }
-  }, [loaded, stops, viaPoints, travelMode, optimize, showBucketListOnMap, clearRenderers, stopLocation, segmentKey]);
+  }, [loaded, stops, viaPoints, travelMode, departureTime, optimize, showBucketListOnMap, clearRenderers, stopLocation, segmentKey, preserveViewport]);
 
   useEffect(() => {
     const timer = setTimeout(calculateRoute, 800);
@@ -1042,6 +1213,54 @@ export default function GoogleMap({
   }, [loaded, bucketListPois, showBucketListOnMap, fitBucketMarkers, stops, clearBucketListMarkers]);
 
   useEffect(() => {
+    if (!loaded || !mapInstance.current) return;
+    const map = mapInstance.current;
+    clearEvChargerMarkers();
+    if (!showEvChargersOnMap) return;
+
+    for (const poi of evChargerPois) {
+      if (!Number.isFinite(poi.lat) || !Number.isFinite(poi.lng)) continue;
+      const pos = { lat: poi.lat, lng: poi.lng };
+      const marker = new google.maps.Marker({
+        map,
+        position: pos,
+        title: `${poi.operator} — ${poi.name}`,
+        zIndex: 88,
+        icon: {
+          path: google.maps.SymbolPath.CIRCLE,
+          scale: 10,
+          fillColor: "#10b981",
+          fillOpacity: 1,
+          strokeColor: "#fff",
+          strokeWeight: 2,
+        },
+      });
+      const info = new google.maps.InfoWindow({ maxWidth: 300 });
+      const btnId = `ev-add-${poi.id}`;
+      marker.addListener("click", () => {
+        const town = poi.town ? ` · ${escapeEvHtml(poi.town)}` : "";
+        info.setContent(
+          `<div style="font-family:system-ui,sans-serif;font-size:13px;line-height:1.4;max-width:280px">` +
+            `<p style="margin:0 0 4px;font-weight:600">${escapeEvHtml(poi.operator)}</p>` +
+            `<p style="margin:0 0 6px;color:#374151">${escapeEvHtml(poi.name)}${town}</p>` +
+            `<p style="margin:0 0 10px;color:#059669;font-weight:600">${poi.maxKw} kW max</p>` +
+            `<button type="button" id="${btnId}" style="border:0;border-radius:8px;background:#ffedd5;color:#9a3412;font-weight:600;font-size:12px;padding:6px 10px;cursor:pointer">` +
+            `${escapeEvHtml(tm("placeAddRoute"))}</button></div>`
+        );
+        info.open(map, marker);
+        google.maps.event.addListenerOnce(info, "domready", () => {
+          const btn = document.getElementById(btnId);
+          btn?.addEventListener("click", () => {
+            onAddEvChargerAsStopRef.current?.(poi);
+            info.close();
+          });
+        });
+      });
+      evChargerMarkers.current.push(marker);
+    }
+  }, [loaded, evChargerPois, showEvChargersOnMap, clearEvChargerMarkers, tm]);
+
+  useEffect(() => {
     const onFullscreenChange = () => {
       const active = document.fullscreenElement === mapShellRef.current;
       setIsFullscreen(active);
@@ -1094,10 +1313,16 @@ export default function GoogleMap({
       ref={mapShellRef}
       className={`relative ${isFullscreen ? "bg-white p-3" : ""}`}
     >
-      {onMapClick && (
+      {(onMapClick || manualDraw || !!onRouteCalculated) && (
         <div className="pointer-events-none absolute top-2 right-2 z-20 flex justify-end gap-2">
           <div className="pointer-events-auto flex flex-wrap justify-end gap-2">
-          {onViaPointsChange && (
+          {manualDraw && (
+            <>
+              <button type="button" onClick={() => onManualPathClear?.()} className="rounded-lg border border-purple-200 bg-white/95 px-3 py-2 text-xs font-medium text-purple-700 shadow-sm hover:bg-white">Weg löschen</button>
+              <button type="button" disabled={!manualPath.length} onClick={() => onManualPathUndo?.()} className="rounded-lg border border-purple-200 bg-white/95 px-3 py-2 text-xs font-medium text-purple-700 shadow-sm hover:bg-white disabled:opacity-40">Letzten Punkt zurück</button>
+            </>
+          )}
+          {onMapClick && onViaPointsChange && (
             <button
               type="button"
               onClick={() => {
@@ -1114,7 +1339,7 @@ export default function GoogleMap({
               {addViaMode ? tm("cancelVia") : tm("addVia")}
             </button>
           )}
-          <button
+          {onMapClick && <button
             type="button"
             onClick={() => {
               setAddMode((v) => !v);
@@ -1128,7 +1353,7 @@ export default function GoogleMap({
           >
             <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
             {addMode ? tm("cancel") : tm("addStop")}
-          </button>
+          </button>}
           {onToggleBucketListOnMap && (
             <button
               type="button"
@@ -1141,6 +1366,20 @@ export default function GoogleMap({
             >
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
               {showBucketListOnMap ? tt("mapBucketOff") : tp("tabBucket")}
+            </button>
+          )}
+          {onToggleEvChargersOnMap && evChargerPois.length > 0 && (
+            <button
+              type="button"
+              onClick={onToggleEvChargersOnMap}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                showEvChargersOnMap
+                  ? "bg-emerald-600 text-white shadow-lg ring-2 ring-emerald-300"
+                  : "bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200 shadow-sm"
+              }`}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+              {showEvChargersOnMap ? tt("mapEvOff") : tt("mapEvOn")}
             </button>
           )}
           <button

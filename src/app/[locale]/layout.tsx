@@ -8,6 +8,7 @@ import Header from "@/components/Header";
 import Footer from "@/components/Footer";
 import CookieBanner from "@/components/CookieBanner";
 import AuthProvider from "@/components/AuthProvider";
+import FileLaunchHandler from "@/components/FileLaunchHandler";
 import { KontoPanelProvider } from "@/components/KontoPanelContext";
 import V2HideSiteChrome from "@/components/v2/V2HideSiteChrome";
 import { routing } from "@/i18n/routing";
@@ -39,6 +40,20 @@ export function generateStaticParams() {
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://www.sniffertrek.com"),
+  applicationName: "SnifferTrek",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    title: "SnifferTrek",
+    statusBarStyle: "default",
+  },
+  icons: {
+    icon: [
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" }],
+  },
 };
 
 export default async function LocaleLayout({ children, params }: Props) {
@@ -58,6 +73,7 @@ export default async function LocaleLayout({ children, params }: Props) {
         <NextIntlClientProvider locale={locale} messages={messages}>
           <AuthProvider>
             <KontoPanelProvider>
+            <FileLaunchHandler />
             <V2HideSiteChrome>
               <Header />
             </V2HideSiteChrome>

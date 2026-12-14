@@ -72,15 +72,10 @@ export default function WelcomePage() {
   const [tripName, setTripName] = useState("");
   const [selectedModules, setSelectedModules] = useState<string[]>(["route"]);
   const [savedTrips, setSavedTrips] = useState<Trip[]>([]);
-  const [showLoginHint, setShowLoginHint] = useState(false);
   const modulesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (user) {
-      setSavedTrips(getAllTrips());
-    } else {
-      setSavedTrips([]);
-    }
+    setSavedTrips(getAllTrips());
   }, [user]);
 
   // Scroll fade-in
@@ -106,15 +101,6 @@ export default function WelcomePage() {
   };
 
   const startNewTrip = () => {
-    if (!user && savedTrips.length >= 1) {
-      if (showLoginHint) {
-        setActiveTripId(savedTrips[0].id);
-        router.push("/planer");
-      } else {
-        setShowLoginHint(true);
-      }
-      return;
-    }
     const name = tripName.trim() || undefined;
     const newTrip = createNewTrip(name);
     newTrip.modules = selectedModules as TripModule[];
@@ -142,39 +128,6 @@ export default function WelcomePage() {
 
       {/* Inspiration ticker */}
       <InspirationTicker />
-
-      {/* Login Hint */}
-      {showLoginHint && (
-        <div className="max-w-3xl mx-auto px-4 sm:px-6 -mt-2 mb-4">
-          <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5">
-            <p className="text-sm font-medium text-amber-800 mb-2">
-              Kostenlos anmelden für weitere Reisen
-            </p>
-            <p className="text-sm text-amber-600 mb-4">
-              Ohne Konto kannst du nur eine Reise bearbeiten. Melde dich an, um beliebig viele Reisen zu planen und sie auf allen Geräten zu synchronisieren.
-            </p>
-            <div className="flex items-center gap-3">
-              <Link
-                href="/login"
-                className="inline-flex items-center gap-2 bg-gradient-to-r from-blue-600 to-cyan-500 text-white px-5 py-2.5 rounded-xl text-sm font-semibold hover:shadow-lg transition-all"
-              >
-                Jetzt anmelden
-              </Link>
-              <button
-                onClick={() => {
-                  if (savedTrips.length > 0) {
-                    setActiveTripId(savedTrips[0].id);
-                    router.push("/planer");
-                  }
-                }}
-                className="text-sm text-amber-600 hover:text-amber-800 font-medium transition-colors"
-              >
-                Ohne Anmeldung planen →
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Module selection with photo cards */}
       <section

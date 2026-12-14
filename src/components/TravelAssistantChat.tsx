@@ -4,7 +4,6 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { useTranslations, useLocale } from "next-intl";
 import { Link, useRouter } from "@/i18n/navigation";
 import { Loader2, MessageCircle, Sparkles, X } from "lucide-react";
-import { useAuth } from "@/components/AuthProvider";
 import { useTravelAssistant } from "@/components/TravelAssistantContext";
 import { loadAirportCatalog, type AirportRecord } from "@/lib/airportMatch";
 import {
@@ -26,7 +25,6 @@ import {
 } from "@/lib/travelAssistant";
 import {
   createNewTrip,
-  getAllTrips,
   saveTrip,
   setActiveTripId,
 } from "@/lib/tripStorage";
@@ -40,7 +38,6 @@ export default function TravelAssistantChat() {
   const locale = useLocale();
   const { open, closeAssistant, openAssistant, pendingDemo, clearPendingDemo } =
     useTravelAssistant();
-  const { user } = useAuth();
   const router = useRouter();
   const [messages, setMessages] = useState<ChatRow[]>([
     { role: "assistant", content: WELCOME },
@@ -51,7 +48,6 @@ export default function TravelAssistantChat() {
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
-  const [loginHint, setLoginHint] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   const loadCoteDemo = () => {
@@ -61,7 +57,6 @@ export default function TravelAssistantChat() {
     setReady(true);
     setInput("");
     setError("");
-    setLoginHint(false);
   };
 
   useEffect(() => {
@@ -74,7 +69,7 @@ export default function TravelAssistantChat() {
   useEffect(() => {
     if (!open) return;
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, open, ready, loginHint]);
+  }, [messages, open, ready]);
 
   useEffect(() => {
     if (!open || !pendingDemo) return;
@@ -88,7 +83,6 @@ export default function TravelAssistantChat() {
     setReady(false);
     setInput("");
     setError("");
-    setLoginHint(false);
   };
 
   const send = async (text: string) => {
@@ -220,11 +214,6 @@ export default function TravelAssistantChat() {
 
   const openPlanerWithDraft = () => {
     if (creating) return;
-    const localTrips = getAllTrips();
-    if (!user && localTrips.length >= 1) {
-      setLoginHint(true);
-      return;
-    }
 
     setCreating(true);
     try {
@@ -318,33 +307,10 @@ export default function TravelAssistantChat() {
             )}
           </div>
 
-          {(canOpenPlaner || loginHint || error) && (
+          {(canOpenPlaner || error) && (
             <div className="flex-shrink-0 space-y-2 border-t border-[#e8e8ed] px-4 py-3">
               {error && <p className="text-xs text-red-600">{error}</p>}
-              {loginHint ? (
-                <div className="rounded-[12px] border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950">
-                  <p className="mb-2 font-medium">{t("guestLimit")}</p>
-                  <div className="flex flex-wrap gap-2">
-                    <Link href="/login" className="st-btn-primary px-3 py-1.5 text-xs" onClick={closeAssistant}>
-                      {t("signIn")}
-                    </Link>
-                    <button
-                      type="button"
-                      className="text-xs font-medium text-amber-900 underline"
-                      onClick={() => {
-                        const trips = getAllTrips();
-                        if (trips[0]) {
-                          setActiveTripId(trips[0].id);
-                          closeAssistant();
-                          router.push("/planer");
-                        }
-                      }}
-                    >
-                      {t("openExisting")}
-                    </button>
-                  </div>
-                </div>
-              ) : canOpenPlaner ? (
+              {canOpenPlaner ? (
                 <div className="space-y-2">
                   {summaryLine ? (
                     <p className="text-xs font-medium text-[#1d1d1f] leading-snug">

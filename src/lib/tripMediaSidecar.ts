@@ -423,7 +423,7 @@ export function leanTripForCloud(trip: Trip): Trip {
  if (trip.routes) {
   leanRoutes = { ...trip.routes };
   for (const key of Object.keys(leanRoutes) as (keyof typeof leanRoutes)[]) {
-   if (key === "routingOptions" || key === "bookedFlights") continue;
+   if (key === "routingOptions" || key === "bookedFlights" || key === "evChargers") continue;
    const route = leanRoutes[key];
    if (!route || !("stops" in route) || !route.stops) continue;
    const { lean } = collectStopMedia(route.stops);
@@ -481,7 +481,7 @@ export function leanTripForStorage(trip: Trip): { trip: Trip; mediaOk: boolean }
  if (trip.routes) {
  leanRoutes = { ...trip.routes };
  for (const key of Object.keys(leanRoutes) as (keyof typeof leanRoutes)[]) {
- if (key === "routingOptions" || key === "bookedFlights") continue;
+ if (key === "routingOptions" || key === "bookedFlights" || key === "evChargers") continue;
  const route = leanRoutes[key];
  if (!route || !("stops" in route) || !route.stops) continue;
  const { lean, media: routeMedia } = collectStopMedia(route.stops);
@@ -565,7 +565,7 @@ export function hydrateTripMedia(trip: Trip): Trip {
  if (trip.routes) {
  const routes = { ...trip.routes };
  for (const key of Object.keys(routes) as (keyof typeof routes)[]) {
- if (key === "routingOptions" || key === "bookedFlights") continue;
+ if (key === "routingOptions" || key === "bookedFlights" || key === "evChargers") continue;
  const route = routes[key];
  if (route && "stops" in route && route.stops) {
  routes[key] = { ...route, stops: applyStopMedia(route.stops, stopMedia) };

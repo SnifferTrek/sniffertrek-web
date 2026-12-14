@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { Link, usePathname } from "@/i18n/navigation";
 import { useAuth } from "./AuthProvider";
 import { useKontoPanel } from "./KontoPanelContext";
+import { isAuthEnabled } from "@/lib/authEnabled";
 import { isMasterUser } from "@/lib/isMasterUser";
 import { TRAVEL_REPORT_NAV } from "@/lib/travelReports/travelReportNav";
 import LanguageSwitcher from "./LanguageSwitcher";
@@ -23,6 +24,7 @@ export default function Header() {
   const pathname = usePathname();
   const { user, loading } = useAuth();
   const { openKonto } = useKontoPanel();
+  const authOn = isAuthEnabled();
   const isAdmin = isMasterUser(user);
   const unsereActive =
     pathname === "/unsere-reisen" || pathname.startsWith("/unsere-reisen/") || pathname.startsWith("/reisebericht/");
@@ -137,7 +139,8 @@ export default function Header() {
                 <Settings className="h-4 w-4" />
               </Link>
             )}
-            {!loading &&
+            {authOn &&
+              !loading &&
               (user ? (
                 <div className="flex items-center border-l border-black/8 pl-2">
                   <button
@@ -227,6 +230,7 @@ export default function Header() {
             </div>
 
             {!loading &&
+              authOn &&
               (user ? (
                 <button
                   type="button"

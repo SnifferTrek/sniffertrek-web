@@ -4,6 +4,7 @@ import { useEffect } from "react";
 
 import { useAuth } from "@/components/AuthProvider";
 import { useKontoPanel } from "@/components/KontoPanelContext";
+import { isAuthEnabled } from "@/lib/authEnabled";
 import { useRouter } from "@/i18n/navigation";
 
 /**
@@ -15,7 +16,10 @@ export default function KontoPage() {
  const { openKonto } = useKontoPanel();
 
  useEffect(() => {
- if (!configured) return;
+ if (!isAuthEnabled() || !configured) {
+ router.replace("/");
+ return;
+ }
  if (loading) return;
  if (!user) {
  router.replace("/login?next=/konto");

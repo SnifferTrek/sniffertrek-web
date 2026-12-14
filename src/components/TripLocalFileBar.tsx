@@ -38,6 +38,7 @@ type Props = {
   onFileWriteAfterBrowserSave: () => void | Promise<void>;
   /** Nach erfolgreichem Datei-Speichern (unsaved zurücksetzen). */
   onFileSaveComplete?: () => void;
+  inline?: boolean;
 };
 
 export default function TripLocalFileBar({
@@ -47,6 +48,7 @@ export default function TripLocalFileBar({
   onTripImported,
   onFileWriteAfterBrowserSave,
   onFileSaveComplete,
+  inline = false,
 }: Props) {
   const t = useTranslations("planer");
   const [linkState, setLinkState] = useState<TripFileLinkState>({ status: "none" });
@@ -318,9 +320,15 @@ export default function TripLocalFileBar({
         onTripImported(imported);
         const state = await tripLocalFileSession.resolveLinkState(imported.id);
         setLinkState(state);
+        setSaveToast(
+          t("localFileOpenedOk", {
+            name: imported.name?.trim() || imported.id,
+          }),
+        );
       }
-    } catch {
-      window.alert(t("localFileInvalid"));
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? `\n\n(${err.message})` : "";
+      window.alert(`${t("localFileInvalid")}${detail}`);
     } finally {
       setFileBusySafe(false);
     }
@@ -394,7 +402,7 @@ export default function TripLocalFileBar({
 
   return (
     <>
-      {needsFileOpen && (
+      {!inline && needsFileOpen && (
         <div className="border-b border-sky-300 bg-sky-50 px-4 py-3">
           <div className="max-w-7xl mx-auto flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 text-sm text-sky-950 leading-relaxed">
@@ -426,16 +434,16 @@ export default function TripLocalFileBar({
       )}
 
       <div
-        className={`border-b px-4 py-2.5 ${
-          showIntroBanner ? "bg-amber-50 border-amber-200" : "bg-gray-50/90 border-gray-200"
-        }`}
+        className={`${inline ? "border-0 bg-transparent px-0 py-0" : `border-b px-4 py-2.5 ${
+          showIntroBanner ? "bg-amber-50 border-amber-200" : "bg-sky-50 border-sky-200"
+        }`}`}
       >
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center gap-x-4 gap-y-2 justify-between">
+        <div className={`${inline ? "flex items-center" : "max-w-7xl mx-auto flex flex-wrap items-center gap-x-4 gap-y-2 justify-between"}`}>
           <div className="min-w-0 flex-1 text-sm leading-snug">
-            {showIntroBanner && (
+            {!inline && showIntroBanner && (
               <p className="text-sm text-amber-950 leading-relaxed">{t("localFileBannerShort")}</p>
             )}
-            {!needsFileOpen && linkState.status === "linked" && (
+            {!inline && !needsFileOpen && linkState.status === "linked" && (
               <p className="flex flex-wrap items-center gap-2 text-gray-600">
                 <span className="inline-flex shrink-0 items-center gap-1 text-green-800 bg-green-100 px-2 py-0.5 rounded-md text-xs font-medium">
                   <Check className="w-3.5 h-3.5" />
@@ -446,12 +454,12 @@ export default function TripLocalFileBar({
                 </span>
               </p>
             )}
-            {!needsFileOpen && linkState.status === "needs_reconnect" && showRelinkActions && (
+            {!inline && !needsFileOpen && linkState.status === "needs_reconnect" && showRelinkActions && (
               <p className="text-amber-900 text-xs sm:text-sm">
                 {t("localFileReconnectSteps", { name: fileNameForHint })}
               </p>
             )}
-            {linkState.status === "write_failed" && (
+            {!inline && linkState.status === "write_failed" && (
               <p className="text-red-700 text-sm">{t("localFileWriteFailed")}</p>
             )}
           </div>

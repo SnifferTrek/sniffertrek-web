@@ -13,6 +13,7 @@ import {
   ArrowRight,
   KeyRound,
 } from "lucide-react";
+import { isAuthEnabled } from "@/lib/authEnabled";
 import { supabase } from "@/lib/supabase";
 import { updatePassword } from "@/lib/auth";
 
@@ -50,6 +51,11 @@ function AuthCallbackContent() {
   const [bootError, setBootError] = useState("");
 
   useEffect(() => {
+    if (!isAuthEnabled()) {
+      router.replace("/");
+      return;
+    }
+
     const handleCallback = async () => {
       try {
         const hashParams = new URLSearchParams(window.location.hash.substring(1));

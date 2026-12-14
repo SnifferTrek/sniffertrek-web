@@ -266,6 +266,7 @@ export function clearTripFileLinkMeta(tripId: string): void {
 }
 
 const JUST_OPENED_FILE_KEY = "sniffertrek_just_opened_file";
+const PENDING_IMPORT_KEY = "sniffertrek_pending_file_import";
 
 /** Nach erfolgreichem «Datei öffnen» – nächster Planer-Mount überspringt den Datei-Hinweis. */
 export function markTripFileJustOpened(tripId: string): void {
@@ -274,6 +275,38 @@ export function markTripFileJustOpened(tripId: string): void {
     sessionStorage.setItem(JUST_OPENED_FILE_KEY, tripId);
   } catch {
     /* ignore */
+  }
+}
+
+/**
+ * Reise direkt nach Datei-Import parken (vor Navigation zum Planer).
+ * Falls localStorage voll/fehlschlägt, kann der Planer die Datei trotzdem laden.
+ */
+export function stashPendingFileImport(trip: Trip): void {
+  if (typeof window === "undefined" || !trip?.id) return;
+  try {
+    sessionStorage.setItem(PENDING_IMPORT_KEY, JSON.stringify(trip));
+  } catch (err) {
+    console.warn("[stashPendingFileImport] sessionStorage failed", err);
+  }
+}
+
+/** Einmalig: importierte Reise aus sessionStorage holen (und löschen). */
+export function consumePendingFileImport(): Trip | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(PENDING_IMPORT_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(PENDING_IMPORT_KEY);
+    const trip = JSON.parse(raw) as Trip;
+    return trip?.id ? trip : null;
+  } catch {
+    try {
+      sessionStorage.removeItem(PENDING_IMPORT_KEY);
+    } catch {
+      /* ignore */
+    }
+    return null;
   }
 }
 
@@ -621,13 +654,34 @@ export class TripLocalFileSession {
     return { status: "linked", fileName: meta.fileName };
   }
 
+  /** Datei-Handle von OS/PWA-Launch übernehmen (Doppelklick / Öffnen mit). */
+  async adoptFileHandle(
+    tripId: string,
+    handle: FileSystemFileHandle,
+    fileName?: string,
+  ): Promise<void> {
+    const name = fileName || handle.name || "Reise.sniffertrek.zip";
+    this.tripId = tripId;
+    this.handle = handle;
+    this.fileName = name;
+    setTripFileLinkMeta(tripId, { fileName: name, linkedAt: new Date().toISOString() });
+    try {
+      await idbPutHandle(tripId, handle, name);
+    } catch (err) {
+      console.warn("[TripLocalFileSession] adoptFileHandle idb failed", err);
+    }
+  }
+
   async openFileAsNewTrip(): Promise<Trip | null> {
     try {
       let fileBlob: Blob;
       let fileName = "";
       let handle: FileSystemFileHandle | null = null;
 
-      if (canOpenFilePicker()) {
+      // Safari: File System Access oft unzuverlässig → klassischer File-Input.
+      const preferInput = isSafariBrowser() || !canOpenFilePicker();
+
+      if (!preferInput) {
         try {
           // Ohne types: .sniffertrek ist auf macOS sonst oft ausgegraut
           const handles = await window.showOpenFilePicker!({ multiple: false });
@@ -647,8 +701,15 @@ export class TripLocalFileSession {
         fileName = picked.fileName;
       }
 
+      if (!fileBlob || fileBlob.size === 0) {
+        throw new Error(
+          `Leere Datei${fileName ? ` (${fileName})` : ""}. Bitte «….sniffertrek.zip» wählen (nicht die .json).`,
+        );
+      }
+
       const trip = await parseTripFileBlob(fileBlob);
       markTripFileJustOpened(trip.id);
+      stashPendingFileImport(trip);
       if (handle) {
         // Handle merken für späteres Speichern – kein requestPermission / createWritable
         // (sonst Chrome: «Änderungen speichern?» schon beim Öffnen).

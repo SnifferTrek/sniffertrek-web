@@ -21,6 +21,8 @@ export interface RouteStop {
  hotelBooked?: boolean;
  discoverySource?: "ai" | "custom" | "google" | "bucket" | "autocomplete" | "manual";
  discoveryEtappeIndex?: number;
+ /** Stable RouteStop association for report placement. */
+ discoveryStopId?: string;
  discoveryCategory?: string;
  discoveryDescription?: string;
  /** Sprache, in der description/highlights erzeugt wurden. */
@@ -46,6 +48,43 @@ export interface RouteStop {
    | "manual";
  /** Kurzer Qualitätshinweis nach «Info laden». */
  discoveryBriefQualityHint?: string;
+}
+
+export interface PlannedActivity {
+ id: string;
+ stopId: string;
+ date: string;
+ title: string;
+ description?: string;
+ category?: string;
+ time?: string;
+ duration?: string;
+ photoDataUrl?: string;
+ includeInReport?: boolean;
+}
+
+export interface PlannedDayTrip {
+ id: string;
+ baseStopId: string;
+ date: string;
+ departureTime?: string;
+ seasonalRouteConfirmed?: boolean;
+ title: string;
+ stops?: string[];
+  routeStops?: RouteStop[];
+ route?: string;
+ notes?: string;
+  routeInfo?: {
+    distance: string;
+    duration: string;
+    stops: number;
+    legs: RouteLegInfo[];
+    overviewPolyline?: string;
+  };
+ includeInReport?: boolean;
+ type?: "drive" | "hike";
+ manualPath?: Array<{ lat: number; lng: number }>;
+ viaPoints?: ViaPoint[];
 }
 
 /** Start/Ziel immer; Zwischenstopps nur wenn nicht als Nur-POI markiert. */
@@ -188,11 +227,34 @@ export interface TripRoutingOptions {
  distanceUnit?: "auto" | "km" | "mi";
 }
 
+/** Letzte Ladestationen-Suche (Koordinaten + Metadaten) – in Reise-JSON / Cloud. */
+export interface TripEvChargersData {
+ searchedAt: string;
+ minKw: number;
+ operators: string[];
+ sites: TripEvChargerSite[];
+ /** Marker auf der Routenkarte sichtbar */
+ showOnMap?: boolean;
+}
+
+export interface TripEvChargerSite {
+ id: number;
+ name: string;
+ operator: string;
+ maxKw: number;
+ lat: number;
+ lng: number;
+ country?: string;
+ town?: string;
+}
+
 export interface TripRoutes {
  route?: ModuleRoute;
  flights?: ModuleRoute;
  car?: ModuleRoute;
  train?: ModuleRoute;
+ /** Ladestationen entlang der Autoroute (gespeicherte Suchergebnisse) */
+ evChargers?: TripEvChargersData;
  /** Autoroute-Optionen – überlebt Cloud-Sync ohne extra DB-Spalten */
  routingOptions?: TripRoutingOptions;
  /** Gebuchte Flüge – in routes-JSON für Cloud ohne neue Spalte */
@@ -285,6 +347,8 @@ export interface Trip {
  travelMode: TravelMode;
  modules?: TripModule[];
  stops: RouteStop[];
+ activities?: PlannedActivity[];
+ dayTrips?: PlannedDayTrip[];
  routes?: TripRoutes;
  startDate: string;
  endDate: string;

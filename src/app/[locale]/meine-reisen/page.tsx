@@ -14,7 +14,6 @@ import {
   Car,
   ArrowRight,
   FolderOpen,
-  LogIn,
   FileDown,
   HardDrive,
   FileUp,
@@ -37,6 +36,7 @@ import {
   isSafariBrowser,
   saveTripToChosenHandle,
   startSaveFilePickerInUserGesture,
+  stashPendingFileImport,
   tripLocalFileSession,
 } from "@/lib/tripLocalFileAccess";
 import { downloadTripFile } from "@/lib/tripLocalFileDocument";
@@ -62,9 +62,8 @@ export default function MeineReisenPage() {
 
   useEffect(() => {
     if (loading) return;
-    // Liste nur wenn angemeldet (Cloud/Browser-Metadaten)
-    if (user) refreshTrips();
-    else setTrips([]);
+    // Datei-first: lokale Browser-Kopie für alle – Anmeldung ist optional (Cloud-Sync).
+    refreshTrips();
   }, [loading, user, refreshTrips]);
 
   const handleDelete = (id: string) => {
@@ -76,7 +75,6 @@ export default function MeineReisenPage() {
   };
 
   const handleNewTrip = () => {
-    if (!user) return;
     const newTrip = createNewTrip();
     saveTrip(newTrip);
     setActiveTripId(newTrip.id);
@@ -93,10 +91,13 @@ export default function MeineReisenPage() {
         const ok = window.confirm(t("fileTripIdMismatch"));
         if (!ok) return;
       }
-      saveTrip(imported);
+      stashPendingFileImport(imported);
+      const ok = saveTrip(imported);
       setActiveTripId(imported.id);
       refreshTrips();
-      // Hard navigation – zuverlässiger als client router nach File-Picker
+      if (!ok && !getAllTrips().some((x) => x.id === imported.id)) {
+        window.alert(t("openFileSaveFailed"));
+      }
       window.location.assign("/planer");
     } catch (err) {
       console.error("[MeineReisen] open file failed", err);
@@ -139,9 +140,8 @@ export default function MeineReisenPage() {
       .finally(() => setFileBusyId(null));
   };
 
-  const subtitle = !user
-    ? t("subtitleGuest")
-    : trips.length === 0
+  const subtitle =
+    trips.length === 0
       ? t("subtitleEmpty")
       : trips.length === 1
         ? t("subtitleCountOne")
@@ -164,83 +164,54 @@ export default function MeineReisenPage() {
               <FolderOpen className="w-7 h-7 text-white/80" />
               <h1 className="text-2xl sm:text-3xl font-bold text-white">{t("title")}</h1>
             </div>
-            {user ? <p className="text-blue-100 text-sm">{subtitle}</p> : null}
+            <p className="text-blue-100 text-sm">{subtitle}</p>
+            {!user ? <p className="text-blue-50/90 text-xs mt-1">{t("subtitleGuest")}</p> : null}
           </div>
-          {user ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={openingFile}
-                onClick={() => void handleOpenFromFile()}
-                className="inline-flex items-center gap-2 bg-white/15 border border-white/30 text-white px-5 py-2.5 rounded-xl text-sm font-semibold hover:bg-white/25 transition-all disabled:opacity-50"
-              >
-                <FileUp className="w-4 h-4" />
-                {openingFile ? t("openingFile") : t("openFromFile")}
-              </button>
-              <button
-                type="button"
-                onClick={handleNewTrip}
-                className="inline-flex items-center gap-2 bg-white text-blue-700 px-5 py-2.5 rounded-xl text-sm font-semibold hover:bg-blue-50 transition-all shadow-lg"
-              >
-                <Plus className="w-4 h-4" />
-                {trips.length === 0 ? t("firstTrip") : t("newTrip")}
-              </button>
-            </div>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={openingFile}
+              onClick={() => void handleOpenFromFile()}
+              className="inline-flex items-center gap-2 bg-white/15 border border-white/30 text-white px-5 py-2.5 rounded-xl text-sm font-semibold hover:bg-white/25 transition-all disabled:opacity-50"
+            >
+              <FileUp className="w-4 h-4" />
+              {openingFile ? t("openingFile") : t("openFromFile")}
+            </button>
+            <button
+              type="button"
+              onClick={handleNewTrip}
+              className="inline-flex items-center gap-2 bg-white text-blue-700 px-5 py-2.5 rounded-xl text-sm font-semibold hover:bg-blue-50 transition-all shadow-lg"
+            >
+              <Plus className="w-4 h-4" />
+              {trips.length === 0 ? t("firstTrip") : t("newTrip")}
+            </button>
+          </div>
         </div>
       </div>
 
       <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
-        {!user ? (
+        {trips.length === 0 ? (
           <div className="bg-white rounded-2xl p-12 shadow-sm border border-gray-100 text-center">
             <div className="w-20 h-20 bg-blue-50 rounded-3xl flex items-center justify-center mx-auto mb-6">
               <FileUp className="w-10 h-10 text-blue-400" />
             </div>
             <h2 className="text-xl font-semibold text-gray-900 mb-3">{t("guestEmptyTitle")}</h2>
-            <p className="text-amber-800/90 text-sm font-medium max-w-md mx-auto mb-2">
-              {t("guestNotSignedIn")}
-            </p>
-            <p className="text-gray-500 max-w-md mx-auto mb-8">{t("guestEmptyBody")}</p>
+            <p className="text-gray-600 max-w-md mx-auto mb-2">{t("guestEmptyBody")}</p>
+            <p className="text-gray-500 text-sm max-w-md mx-auto mb-8">{t("fileFirstHint")}</p>
             <div className="flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
                 disabled={openingFile}
                 onClick={() => void handleOpenFromFile()}
-                className="inline-flex items-center gap-2 border border-gray-200 bg-white text-gray-800 px-6 py-3 rounded-xl text-sm font-semibold hover:bg-gray-50 transition-all disabled:opacity-50"
+                className="inline-flex items-center gap-2 bg-gradient-to-r from-blue-600 to-cyan-500 text-white px-6 py-3 rounded-xl text-sm font-semibold hover:shadow-lg hover:shadow-blue-500/25 transition-all disabled:opacity-50"
               >
                 <FileUp className="w-5 h-5" />
                 {openingFile ? t("openingFile") : t("openFromFile")}
               </button>
-              <Link
-                href="/login"
-                className="inline-flex items-center gap-2 bg-gradient-to-r from-blue-600 to-cyan-500 text-white px-6 py-3 rounded-xl text-sm font-semibold hover:shadow-lg hover:shadow-blue-500/25 transition-all"
-              >
-                <LogIn className="w-5 h-5" />
-                {t("guestLoginCta")}
-              </Link>
-            </div>
-          </div>
-        ) : trips.length === 0 ? (
-          <div className="bg-white rounded-2xl p-12 shadow-sm border border-gray-100 text-center">
-            <div className="w-20 h-20 bg-blue-50 rounded-3xl flex items-center justify-center mx-auto mb-6">
-              <Map className="w-10 h-10 text-blue-400" />
-            </div>
-            <h2 className="text-xl font-semibold text-gray-900 mb-3">{t("emptyTitle")}</h2>
-            <p className="text-gray-500 max-w-md mx-auto mb-8">{t("emptyBody")}</p>
-            <div className="flex flex-wrap items-center justify-center gap-3">
-              <button
-                type="button"
-                disabled={openingFile}
-                onClick={() => void handleOpenFromFile()}
-                className="inline-flex items-center gap-2 border border-blue-200 bg-blue-50 text-blue-800 px-6 py-3 rounded-xl text-sm font-semibold hover:bg-blue-100 disabled:opacity-50"
-              >
-                <FileUp className="w-5 h-5" />
-                {t("openFromFile")}
-              </button>
               <button
                 type="button"
                 onClick={handleNewTrip}
-                className="inline-flex items-center gap-2 bg-gradient-to-r from-blue-600 to-cyan-500 text-white px-6 py-3 rounded-xl text-sm font-semibold hover:shadow-lg hover:shadow-blue-500/25 transition-all"
+                className="inline-flex items-center gap-2 border border-gray-200 bg-white text-gray-800 px-6 py-3 rounded-xl text-sm font-semibold hover:bg-gray-50 transition-all"
               >
                 <Plus className="w-5 h-5" />
                 {t("firstTrip")}
@@ -379,6 +350,14 @@ export default function MeineReisenPage() {
                         <FileDown className="w-3.5 h-3.5" />
                         {t("saveToFile")}
                       </button>
+                      <Link
+                        href="/planer"
+                        onClick={() => setActiveTripId(trip.id)}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                      >
+                        <Map className="w-3.5 h-3.5" />
+                        {t("openInPlanner")}
+                      </Link>
                       <button
                         type="button"
                         onClick={() => handleDelete(trip.id)}

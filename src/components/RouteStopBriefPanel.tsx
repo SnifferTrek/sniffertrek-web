@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, ImagePlus, Info, Loader2, RefreshCw } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
-import type { RouteStop } from "@/lib/types";
+import type { AiPoiSuggestion, PlannedActivity, RouteStop } from "@/lib/types";
 import { roleLabel, stopHasBriefContent } from "@/lib/stopBrief";
 
 type RouteStopBriefPanelProps = {
@@ -23,6 +23,17 @@ type RouteStopBriefPanelProps = {
   fileToDataUrl: (file: File) => Promise<string | undefined>;
   /** nested = unter Route; list = Ortsinfo-Tab (Stopp-Liste); card = immer offen. */
   layout?: "nested" | "card" | "list";
+  activities?: PlannedActivity[];
+  onAddActivity?: () => void;
+  onUpdateActivity?: (id: string, patch: Partial<PlannedActivity>) => void;
+  onRemoveActivity?: (id: string) => void;
+  activitySuggestions?: AiPoiSuggestion[];
+  activitySuggestionsLoading?: boolean;
+  activitySuggestionsError?: string | null;
+  onDiscoverActivities?: () => void;
+  onAdoptActivitySuggestion?: (suggestion: AiPoiSuggestion) => void;
+  adoptedActivityNames?: Set<string>;
+  suggestionPhotos?: Record<string, string>;
 };
 
 export default function RouteStopBriefPanel({
@@ -41,6 +52,17 @@ export default function RouteStopBriefPanel({
   imageUrlToDataUrl,
   fileToDataUrl,
   layout = "nested",
+  activities = [],
+  onAddActivity,
+  onUpdateActivity,
+  onRemoveActivity,
+  activitySuggestions = [],
+  activitySuggestionsLoading = false,
+  activitySuggestionsError,
+  onDiscoverActivities,
+  onAdoptActivitySuggestion,
+  adoptedActivityNames = new Set<string>(),
+  suggestionPhotos = {},
 }: RouteStopBriefPanelProps) {
   const locale = useLocale();
   const tt = useTranslations("planerTabs");
@@ -215,6 +237,55 @@ export default function RouteStopBriefPanel({
               </button>
             )}
           </div>
+          {onAddActivity && (
+            <div className="border-t border-gray-200 pt-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold text-gray-700">Aktivitäten vor Ort</label>
+                <div className="flex gap-1.5">
+                  {onDiscoverActivities && <button type="button" onClick={onDiscoverActivities} disabled={activitySuggestionsLoading} className="rounded-lg border border-purple-200 bg-purple-50 px-2 py-1 text-[11px] font-semibold text-purple-700 disabled:opacity-50">{activitySuggestionsLoading ? "Suche…" : "10 Aktivitäten entdecken"}</button>}
+                  <button type="button" onClick={onAddActivity} className="rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700">+ Aktivität</button>
+                </div>
+              </div>
+              {activitySuggestionsError ? <p className="text-[11px] text-red-600">{activitySuggestionsError}</p> : null}
+              {activitySuggestions.length > 0 ? (
+                <div className="space-y-1.5 rounded-lg border border-purple-100 bg-purple-50/50 p-2">
+                  <p className="text-[11px] font-semibold text-purple-800">Vorschläge für {stop.name}</p>
+                  {activitySuggestions.slice(0, 10).map((suggestion) => {
+                    const adopted = adoptedActivityNames.has(suggestion.name.trim().toLowerCase());
+                    return <div key={suggestion.name} className="rounded border border-gray-200 bg-white p-2">
+                      <div className="flex items-start gap-2">{suggestionPhotos[suggestion.name] ? <img src={suggestionPhotos[suggestion.name]} alt="" className="h-12 w-16 shrink-0 rounded object-cover" /> : null}<div className="min-w-0 flex-1"><div className="flex items-start justify-between gap-2"><div><p className="text-xs font-semibold text-gray-800">{suggestion.name}</p><p className="text-[10px] text-gray-500">{suggestion.category}</p></div><button type="button" disabled={adopted} onClick={() => onAdoptActivitySuggestion?.(suggestion)} className="shrink-0 rounded border border-blue-200 px-2 py-1 text-[10px] font-semibold text-blue-700 disabled:border-emerald-200 disabled:text-emerald-700">{adopted ? "Übernommen" : "Übernehmen"}</button></div></div></div>
+                      {suggestion.description ? <p className="mt-1 text-[11px] leading-snug text-gray-600">{suggestion.description}</p> : null}
+                    </div>;
+                  })}
+                </div>
+              ) : null}
+              {activities.map((activity) => (
+                <div key={activity.id} className="rounded-lg border border-gray-200 bg-white p-2 space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input value={activity.title} onChange={(e) => onUpdateActivity?.(activity.id, { title: e.target.value })} placeholder="Titel" className="col-span-2 rounded border border-gray-200 px-2 py-1 text-xs" />
+                    <input type="date" value={activity.date} onChange={(e) => onUpdateActivity?.(activity.id, { date: e.target.value })} className="rounded border border-gray-200 px-2 py-1 text-xs" />
+                    <input value={activity.time || ""} onChange={(e) => onUpdateActivity?.(activity.id, { time: e.target.value })} placeholder="Zeit (optional)" className="rounded border border-gray-200 px-2 py-1 text-xs" />
+                    <input value={activity.duration || ""} onChange={(e) => onUpdateActivity?.(activity.id, { duration: e.target.value })} placeholder="Dauer" className="rounded border border-gray-200 px-2 py-1 text-xs" />
+                    <input value={activity.category || ""} onChange={(e) => onUpdateActivity?.(activity.id, { category: e.target.value })} placeholder="Kategorie" className="rounded border border-gray-200 px-2 py-1 text-xs" />
+                  </div>
+                  <textarea value={activity.description || ""} onChange={(e) => onUpdateActivity?.(activity.id, { description: e.target.value })} placeholder="Notizen, z. B. Parkplatz am Dorfrand" rows={2} className="w-full rounded border border-gray-200 px-2 py-1 text-xs" />
+                  {activity.photoDataUrl ? <img src={activity.photoDataUrl} alt="" className="h-24 w-full rounded object-cover" /> : null}
+                  <label className="inline-flex cursor-pointer items-center rounded border border-gray-200 px-2 py-1 text-[11px] text-gray-600">
+                    Foto hinzufügen
+                    <input type="file" accept="image/*" className="hidden" onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.currentTarget.value = "";
+                      if (file) void fileToDataUrl(file).then((url) => onUpdateActivity?.(activity.id, { photoDataUrl: url }));
+                    }} />
+                  </label>
+                  <div className="flex items-center justify-between">
+                    <label className="flex items-center gap-1 text-[11px] text-gray-600"><input type="checkbox" checked={activity.includeInReport !== false} onChange={(e) => onUpdateActivity?.(activity.id, { includeInReport: e.target.checked })} /> Im PDF</label>
+                    <button type="button" onClick={() => onRemoveActivity?.(activity.id)} className="text-[11px] text-red-600 hover:underline">Entfernen</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

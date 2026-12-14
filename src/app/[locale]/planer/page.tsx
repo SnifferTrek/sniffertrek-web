@@ -76,6 +76,8 @@ import {
   TripModule,
   TransportModule,
   ViaPoint,
+  PlannedActivity,
+  PlannedDayTrip,
   PdfPhotoPlacement,
   PdfPhotoLayout,
 } from "@/lib/types";
@@ -109,7 +111,13 @@ import { mergeTripRecords, preserveStopPhotos, syncTripRouteStops } from "@/lib/
 import { normalizePdfPhotoCaption, PDF_PHOTO_CAPTION_MAX_LENGTH } from "@/lib/pdfPhotoCaption";
 import { saveTripToCloud, deleteTripFromCloud } from "@/lib/cloudSync";
 import { useAuth } from "@/components/AuthProvider";
-import GoogleMap, { useGoogleAutocomplete, type MapHighlightPoi } from "@/components/GoogleMap";
+import GoogleMap, {
+  useGoogleAutocomplete,
+  type EvChargerMapPoi,
+  type MapHighlightPoi,
+} from "@/components/GoogleMap";
+import EvChargersAlongRoute from "@/components/EvChargersAlongRoute";
+import DayTripRouteEditor from "@/components/DayTripRouteEditor";
 import HotelDatePicker from "@/components/HotelDatePicker";
 import { POI, searchPOIs, searchPOIsAlongRoute } from "@/lib/poiService";
 import { Landmark, loadLandmarks, filterLandmarks, filterLandmarksAlongRoute, CATEGORIES, CONTINENTS } from "@/lib/landmarkService";
@@ -133,6 +141,7 @@ import {
   resolveRouteStopInsertIndex,
   ROUTE_TITLE_AS_DESTINATION_MESSAGE,
 } from "@/lib/routeStops";
+import { decodePolyline, resolveBestStopInsertIndex } from "@/lib/routeInsertIndex";
 import {
   buildBookingHotelLink,
   buildExpediaHotelLink,
@@ -162,7 +171,7 @@ import { partnerLabelFromUrl, partnerLinkCta } from "@/lib/partnerLabelFromUrl";
 import { PartnerAffiliateMark } from "@/components/PartnerLinkBadge";
 import { parseHotelBookingIcs } from "@/lib/parseHotelBookingIcs";
 import TripLocalFileBar from "@/components/TripLocalFileBar";
-import { freezeTripForFile } from "@/lib/tripLocalFileAccess";
+import { consumePendingFileImport, freezeTripForFile } from "@/lib/tripLocalFileAccess";
 import {
   computeHotelStaysTimeline,
   getBookedHotelDatesOnly,
@@ -259,13 +268,20 @@ export default function PlanerPage() {
     duration: string;
     stops: number;
     legs: RouteLegInfo[];
+    overviewPolyline?: string;
   } | null>(null);
+  const routePathRef = useRef<Array<{ lat: number; lng: number }>>([]);
+  useEffect(() => {
+    const encoded = trip.routes?.route?.overviewPolyline;
+    if (encoded) routePathRef.current = decodePolyline(encoded);
+  }, [trip.id, trip.routes?.route?.overviewPolyline]);
   const [savedTrips, setSavedTrips] = useState<Trip[]>([]);
   const [showTripList, setShowTripList] = useState(false);
   const planerRouter = useRouter();
   const [saveStatus, setSaveStatus] = useState<"idle" | "saved">("idle");
   const [activeTab, setActiveTab] = useState<
     | "route"
+    | "dayTrips"
     | "ortsinfo"
     | "hotels"
     | "flights"
@@ -290,6 +306,9 @@ export default function PlanerPage() {
   const [aiPois, setAiPois] = useState<AiPoiSuggestion[]>([]);
   const [aiPoisLoading, setAiPoisLoading] = useState(false);
   const [aiPoisError, setAiPoisError] = useState<string | null>(null);
+  const [activitySuggestions, setActivitySuggestions] = useState<Record<string, AiPoiSuggestion[]>>({});
+  const [activitySuggestionsLoading, setActivitySuggestionsLoading] = useState<string | null>(null);
+  const [activitySuggestionsError, setActivitySuggestionsError] = useState<Record<string, string>>({});
   const [landmarks, setLandmarks] = useState<Landmark[]>([]);
   const [landmarkQuery, setLandmarkQuery] = useState("");
   const [landmarkCategory, setLandmarkCategory] = useState("");
@@ -341,7 +360,21 @@ export default function PlanerPage() {
   const [photoAspectByUrl, setPhotoAspectByUrl] = useState<Record<string, number>>({});
   const [quickStopDrafts, setQuickStopDrafts] = useState<Array<{ id: string; name: string; lat?: number; lng?: number }>>([]);
   const quickStopDraftsRef = useRef(quickStopDrafts);
+  const quickStopInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const autocompleteStopSelectionRef = useRef<Record<string, { value: string; at: number }>>({});
+  const quickStopConsumedRef = useRef<Set<string>>(new Set());
   quickStopDraftsRef.current = quickStopDrafts;
+
+  useEffect(() => {
+    const newest = quickStopDrafts[quickStopDrafts.length - 1];
+    if (!newest) return;
+    const timer = window.setTimeout(() => {
+      const input = quickStopInputRefs.current[newest.id];
+      input?.focus();
+      input?.setSelectionRange(input.value.length, input.value.length);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [quickStopDrafts.length]);
   const [draggingRouteStopId, setDraggingRouteStopId] = useState<string | null>(null);
   const [dropInsertIndex, setDropInsertIndex] = useState<number | null>(null);
   const [saveBlockedMessage, setSaveBlockedMessage] = useState<string | null>(null);
@@ -470,6 +503,15 @@ export default function PlanerPage() {
 
   // Load active trip or redirect to welcome
   useEffect(() => {
+    // Datei-Import (Meine Reisen → Planer): sessionStorage hat Vorrang vor localStorage.
+    const pending = consumePendingFileImport();
+    if (pending) {
+      saveTrip(pending);
+      setActiveTripId(pending.id);
+      setTrip(pending);
+      setSavedTrips(getAllTrips());
+      return;
+    }
     const activeId = getActiveTripId();
     if (activeId) {
       const existing = loadTripHydrated(activeId);
@@ -923,75 +965,35 @@ export default function PlanerPage() {
     placeName: string,
     lat: number,
     lng: number,
-    insertAtIndex?: number,
+    _insertAtIndex?: number,
     photoUrl?: string
   ) => {
-    updateTrip((prev) => {
-      const routeStops =
-        activeTab === "route"
-          ? prev.stops
-          : TRANSPORT_TABS.includes(activeTab)
-            ? prev.routes?.[activeTab as TransportModule]?.stops || defaultStopsForRoute()
-            : prev.stops;
-
-      const baseName = (placeName || "Ort").trim();
-      const baseKey = normalizePlaceKey(baseName);
-      const hasSameName = routeStops.some((s) => normalizePlaceKey(s.name) === baseKey);
-      const finalName = hasSameName ? `${baseName} (POI)` : baseName;
-      const effectiveInsertIdx =
-        insertAtIndex != null && Number.isFinite(insertAtIndex)
-          ? Math.max(0, Math.min(routeStops.length, insertAtIndex))
-          : (() => {
-              const endIdx = routeStops.findIndex((s) => s.type === "end");
-              return endIdx >= 0 ? endIdx : routeStops.length;
-            })();
-      const discoveryEtappeIndex = Math.max(
-        0,
-        routeStops
-          .slice(0, effectiveInsertIdx)
-          .filter((s) => s.type === "stop" && !!s.isHotel).length
-      );
-      const newStop: RouteStop = {
-        id: `stop-${Date.now()}`,
-        name: finalName,
-        type: "stop",
-        lat,
-        lng,
-        discoverySource: "google",
-        discoveryCategory: "Karten-POI",
-        discoveryEtappeIndex,
-        discoveryAddedAt: new Date().toISOString(),
-        discoveryPhotoUrl: photoUrl,
-      };
-      const newStops = [...routeStops];
-      if (insertAtIndex != null && insertAtIndex >= 0 && insertAtIndex <= newStops.length) {
-        newStops.splice(insertAtIndex, 0, newStop);
-      } else {
-        const endIdx = newStops.findIndex((s) => s.type === "end");
-        newStops.splice(endIdx >= 0 ? endIdx : newStops.length, 0, newStop);
-      }
-
-      const now = new Date().toISOString();
-      let next: Trip;
-      if (activeTab === "route") {
-        next = syncTripRouteStops({ ...prev, stops: newStops, updatedAt: now });
-      } else if (TRANSPORT_TABS.includes(activeTab)) {
-        const key = activeTab as TransportModule;
-        next = {
-          ...prev,
-          updatedAt: now,
-          routes: {
-            ...prev.routes,
-            [key]: { ...prev.routes?.[key], stops: newStops },
-          },
-        };
-      } else {
-        next = syncTripRouteStops({ ...prev, stops: newStops, updatedAt: now });
-      }
-      queueMicrotask(() => persistTripSnapshot(next));
-      return next;
+    const baseName = (placeName || "Ort").trim();
+    const baseKey = normalizePlaceKey(baseName);
+    const hasSameName = currentRouteStops.some((s) => normalizePlaceKey(s.name) === baseKey);
+    const finalName = hasSameName ? `${baseName} (POI)` : baseName;
+    void addStopSmart(finalName, lat, lng, {
+      discoverySource: "google",
+      discoveryCategory: "Karten-POI",
+      discoveryPhotoUrl: photoUrl,
+      discoveryAddedAt: new Date().toISOString(),
     });
   };
+
+  const routeStopsSnapshot = useCallback((t: Trip): RouteStop[] => {
+    if (activeTab === "route" || !TRANSPORT_TABS.includes(activeTab)) return [...(t.stops || [])];
+    const key = activeTab as TransportModule;
+    return [...(t.routes?.[key]?.stops || defaultStopsForRoute())];
+  }, [activeTab]);
+
+  const syncRoutePathFromTrip = useCallback((t: Trip) => {
+    const routeKey =
+      activeTab === "route" || activeTab === "car" || activeTab === "train" || activeTab === "flights"
+        ? (activeTab as "route" | "car" | "train" | "flights")
+        : "route";
+    const encoded = t.routes?.[routeKey]?.overviewPolyline || routeInfo?.overviewPolyline;
+    if (encoded) routePathRef.current = decodePolyline(encoded);
+  }, [activeTab, routeInfo?.overviewPolyline]);
 
   const addStopSmart = async (
     name: string,
@@ -999,66 +1001,65 @@ export default function PlanerPage() {
     lng?: number,
     extraFields?: Partial<RouteStop>
   ): Promise<boolean> => {
-    const wantedKey = normalizePlaceKey(name);
-    if (currentRouteStops.some((s) => normalizePlaceKey(s.name) === wantedKey)) {
-      return false;
-    }
+    // Derselbe Ort darf mehrfach auf einer Reise vorkommen, z. B. als
+    // Zwischenstopp und später erneut als Rückkehr-/Aufenthaltsort.
     const newStop: RouteStop = { id: `stop-${Date.now()}`, name, type: "stop", lat, lng, ...extraFields };
-
-    // Sofort in den Trip – sonst schreibt «Speichern» die ZIP, während Geocoding noch läuft,
-    // und der neue Ort fehlt in der Datei (auch wenn er kurz danach in der UI erscheint).
-    let inserted = false;
-    updateCurrentStops((prevStops) => {
-      if (prevStops.some((s) => normalizePlaceKey(s.name) === wantedKey)) return prevStops;
-      inserted = true;
-      const next = [...prevStops];
-      const endIdx = next.findIndex((s) => s.type === "end");
-      next.splice(endIdx >= 0 ? endIdx : next.length, 0, newStop);
-      return next;
-    });
-    if (!inserted) return false;
-
-    // Optimale Position nachziehen (async) – speicherrelevant ist der Ort schon drin.
-    if (lat == null || lng == null) return true;
+    if (newStop.discoverySource) newStop.discoveryStopId = newStop.id;
     const stopId = newStop.id;
+
+    const base = routeStopsSnapshot(tripLatestRef.current);
+    const endIdx = base.findIndex((s) => s.type === "end");
+    const provisional = [...base];
+    provisional.splice(endIdx >= 0 ? endIdx : provisional.length, 0, newStop);
+
+    updateCurrentStops(() => provisional);
+
     try {
-      const snapshot = tripLatestRef.current.stops || [];
-      const coords = await Promise.all(
-        snapshot.map(async (s) => {
+      let pointLat = lat;
+      let pointLng = lng;
+      if (pointLat == null || pointLng == null) {
+        const selfGeo = await geocodeStop({ ...newStop, name });
+        if (!selfGeo) return true;
+        pointLat = selfGeo.lat;
+        pointLng = selfGeo.lng;
+      }
+
+      const withPoint = provisional.map((s) =>
+        s.id === stopId ? { ...s, lat: pointLat, lng: pointLng } : s
+      );
+      const geocoded = await Promise.all(
+        withPoint.map(async (s) => {
           if (s.lat != null && s.lng != null) return s;
+          if (!s.name.trim()) return s;
           const c = await geocodeStop(s);
           return c ? { ...s, lat: c.lat, lng: c.lng } : s;
         })
       );
-      const coordById: Record<string, RouteStop> = {};
-      for (const c of coords) coordById[c.id] = c;
-      updateCurrentStops((prevStops) => {
-        if (!prevStops.some((s) => s.id === stopId)) return prevStops;
-        const filled: RouteStop[] = prevStops.map((s) => {
-          const c = coordById[s.id];
-          return c && c.lat != null && s.lat == null ? { ...s, lat: c.lat, lng: c.lng } : s;
-        });
-        const without = filled.filter((s) => s.id !== stopId);
-        const moving = filled.find((s) => s.id === stopId);
-        if (!moving || moving.lat == null || moving.lng == null) return filled;
-        let bestIdx = without.findIndex((s) => s.type === "end");
-        let minDetour = Infinity;
-        for (let i = 0; i < without.length - 1; i++) {
-          const a = without[i], b = without[i + 1];
-          if (a.lat == null || a.lng == null || b.lat == null || b.lng == null) continue;
-          const ab = haversine(a.lat, a.lng, b.lat, b.lng);
-          const ac = haversine(a.lat, a.lng, moving.lat, moving.lng);
-          const cb = haversine(moving.lat, moving.lng, b.lat, b.lng);
-          const detour = ac + cb - ab;
-          if (detour < minDetour) {
-            minDetour = detour;
-            bestIdx = i + 1;
-          }
+
+      syncRoutePathFromTrip(tripLatestRef.current);
+
+      const moving = geocoded.find((s) => s.id === stopId);
+      if (!moving || moving.lat == null || moving.lng == null) {
+        updateCurrentStops(() => geocoded);
+        return true;
+      }
+
+      const without = geocoded.filter((s) => s.id !== stopId);
+      const point = { lat: moving.lat, lng: moving.lng };
+      const bestIdx = resolveBestStopInsertIndex(without, point, routePathRef.current);
+      const ordered = [...without];
+      ordered.splice(bestIdx >= 0 ? bestIdx : ordered.length, 0, moving);
+      const geoById: Record<string, RouteStop> = {};
+      for (const s of geocoded) geoById[s.id] = s;
+      const finalStops = assignStopRoles(ordered).map((s) => {
+        const g = geoById[s.id];
+        if (g?.lat != null && g.lng != null && (s.lat == null || s.lng == null)) {
+          return { ...s, lat: g.lat, lng: g.lng };
         }
-        const next = [...without];
-        next.splice(bestIdx >= 0 ? bestIdx : next.length, 0, moving);
-        return next;
+        return s;
       });
+
+      updateCurrentStops(() => finalStops);
     } catch (err) {
       console.warn("[addStopSmart] reorder after geocode skipped", err);
     }
@@ -1142,31 +1143,8 @@ export default function PlanerPage() {
       })
     );
 
-    let bestIdx = coords.findIndex((s) => s.type === "end");
-    let minDetour = Infinity;
+    syncRoutePathFromTrip(tripLatestRef.current);
 
-    for (let i = 0; i < coords.length - 1; i++) {
-      const a = coords[i];
-      const b = coords[i + 1];
-      if (!a.name.trim() || !b.name.trim()) continue;
-      const aLat = a.lat, aLng = a.lng;
-      const bLat = b.lat, bLng = b.lng;
-      if (aLat == null || aLng == null || bLat == null || bLng == null) continue;
-
-      const ab = haversine(aLat, aLng, bLat, bLng);
-      const ac = haversine(aLat, aLng, lat, lng);
-      const cb = haversine(lat, lng, bLat, bLng);
-      const detour = ac + cb - ab;
-
-      if (detour < minDetour) {
-        minDetour = detour;
-        bestIdx = i + 1;
-      }
-    }
-
-    void bestIdx;
-    void minDetour;
-    // Nach dem Geocoding in den AKTUELLEN Stand einfügen (nicht in die alte Liste).
     const coordById: Record<string, RouteStop> = {};
     for (const c of coords) coordById[c.id] = c;
     updateCurrentStops((prevStops) => {
@@ -1177,23 +1155,10 @@ export default function PlanerPage() {
         const c = coordById[s.id];
         return c && c.lat != null && s.lat == null ? { ...s, lat: c.lat, lng: c.lng } : s;
       });
-      let insertIdx = filled.findIndex((s) => s.type === "end");
-      let best = Infinity;
-      for (let i = 0; i < filled.length - 1; i++) {
-        const a = filled[i];
-        const b = filled[i + 1];
-        if (!a.name.trim() || !b.name.trim()) continue;
-        if (a.lat == null || a.lng == null || b.lat == null || b.lng == null) continue;
-        const detour =
-          haversine(a.lat, a.lng, lat, lng) + haversine(lat, lng, b.lat, b.lng) - haversine(a.lat, a.lng, b.lat, b.lng);
-        if (detour < best) {
-          best = detour;
-          insertIdx = i + 1;
-        }
-      }
+      const insertIdx = resolveBestStopInsertIndex(filled, { lat, lng }, routePathRef.current);
       const next = [...filled];
       next.splice(insertIdx >= 0 ? insertIdx : next.length, 0, upd);
-      return next;
+      return assignStopRoles(next);
     });
   };
 
@@ -1279,6 +1244,117 @@ export default function PlanerPage() {
     }));
   };
 
+  const addActivity = (stopId: string) => {
+    const id = `activity-${Date.now()}`;
+    const activity: PlannedActivity = { id, stopId, date: trip.startDate || "", title: "", includeInReport: true };
+    updateTrip((prev) => ({ ...prev, activities: [...(prev.activities || []), activity] }));
+  };
+  const updateActivity = (id: string, patch: Partial<PlannedActivity>) => {
+    updateTrip((prev) => ({ ...prev, activities: (prev.activities || []).map((a) => a.id === id ? { ...a, ...patch } : a) }));
+  };
+  const removeActivity = (id: string) => {
+    updateTrip((prev) => ({ ...prev, activities: (prev.activities || []).filter((a) => a.id !== id) }));
+  };
+
+  const addDayTrip = (baseStopId: string) => {
+    const dayTrip: PlannedDayTrip = {
+      id: `daytrip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      baseStopId,
+      date: trip.startDate || "",
+      title: "",
+      includeInReport: true,
+    };
+    updateTrip((prev) => ({ ...prev, dayTrips: [...(prev.dayTrips || []), dayTrip] }));
+  };
+  const updateDayTrip = (id: string, patch: Partial<PlannedDayTrip>) => {
+    updateTrip((prev) => ({ ...prev, dayTrips: (prev.dayTrips || []).map((d) => d.id === id ? { ...d, ...patch } : d) }));
+  };
+  const removeDayTrip = (id: string) => {
+    updateTrip((prev) => ({ ...prev, dayTrips: (prev.dayTrips || []).filter((d) => d.id !== id) }));
+  };
+
+  const getActivityDateForStop = (stop: RouteStop) => {
+    const idx = etappen.findIndex((e) =>
+      normalizePlaceKey(e.from) === normalizePlaceKey(stop.name) ||
+      normalizePlaceKey(e.to) === normalizePlaceKey(stop.name),
+    );
+    if (!trip.startDate || idx < 0) return trip.startDate || "";
+    let dayOffset = 0;
+    for (let i = 0; i < idx; i++) {
+      const destination = [...(etappen[i] ? currentRouteStops : [])].reverse().find((candidate) =>
+        candidate.isHotel && normalizePlaceKey(candidate.name) === normalizePlaceKey(etappen[i].to),
+      );
+      dayOffset += Math.max(1, Number(destination?.hotelNights) || 1);
+    }
+    const [y, m, d] = trip.startDate.split("-").map(Number);
+    const date = new Date(y, m - 1, d + dayOffset);
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  };
+
+  const discoverActivitiesForStop = async (stop: RouteStop) => {
+    setActivitySuggestionsLoading(stop.id);
+    setActivitySuggestionsError((prev) => ({ ...prev, [stop.id]: "" }));
+    try {
+      const raw = await fetchAiPois({
+        // Für die Ortsinfo eine isolierte Such-Etappe verwenden. Die komplette
+        // Autoroute würde den Regionsfilter unnötig mit Routengeometrie mischen.
+        etappes: [{
+          index: 0,
+          label: stop.name,
+          from: stop.name,
+          to: stop.name,
+          legs: [],
+          distanceKm: 0,
+          durationFormatted: "0:00 h",
+        }],
+        interests: trip.interests || [],
+        travelMode: trip.travelMode,
+        stops: [stop],
+        etappeIndex: 0,
+        searchRegion: stop.name,
+        searchLat: stop.lat,
+        searchLng: stop.lng,
+        searchRadiusKm: 15,
+        regionOnly: true,
+        language: asAppLocale(locale),
+      });
+      const unique = new globalThis.Map<string, AiPoiSuggestion>();
+      for (const suggestion of raw) {
+        const key = normalizePlaceKey(suggestion.name);
+        if (key && !unique.has(key)) unique.set(key, suggestion);
+      }
+      setActivitySuggestions((prev) => ({ ...prev, [stop.id]: Array.from(unique.values()).slice(0, 10) }));
+      const { fetchPlacePhoto } = await import("@/lib/poiService");
+      for (const suggestion of Array.from(unique.values()).slice(0, 10)) {
+        if (!aiPoiPhotos[suggestion.name]) {
+          fetchPlacePhoto(suggestion.name).then((url) => {
+            if (url) setAiPoiPhotos((prev) => ({ ...prev, [suggestion.name]: url }));
+          });
+        }
+      }
+    } catch (err) {
+      setActivitySuggestionsError((prev) => ({ ...prev, [stop.id]: err instanceof Error ? err.message : "Aktivitäten konnten nicht geladen werden." }));
+    } finally {
+      setActivitySuggestionsLoading(null);
+    }
+  };
+
+  const adoptActivitySuggestion = (stop: RouteStop, suggestion: AiPoiSuggestion) => {
+    const key = normalizePlaceKey(suggestion.name);
+    if ((trip.activities || []).some((a) => a.stopId === stop.id && normalizePlaceKey(a.title) === key)) return;
+    const activity: PlannedActivity = {
+      id: `activity-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      stopId: stop.id,
+      date: getActivityDateForStop(stop),
+      title: suggestion.name,
+      description: suggestion.description,
+      category: suggestion.category,
+      photoDataUrl: aiPoiPhotos[suggestion.name],
+      includeInReport: true,
+    };
+    updateTrip((prev) => ({ ...prev, activities: [...(prev.activities || []), activity] }));
+  };
+
   const printablePhotoForStop = useCallback(
     async (stop: RouteStop, photoUrl?: string) => {
       if (!photoUrl || !stopBriefIncluded(stop)) return undefined;
@@ -1335,7 +1411,9 @@ export default function PlanerPage() {
   const setPdfPhotoCaptionForEtappe = useCallback(
     (etappeIndex: number, photoUrl: string, caption: string) => {
       const key = String(etappeIndex);
-      const normalized = normalizePdfPhotoCaption(caption);
+      // Während der Eingabe auch ein abschliessendes Leerzeichen erhalten;
+      // trimmen/limitieren erfolgt erst bei der PDF-Ausgabe.
+      const normalized = caption.slice(0, PDF_PHOTO_CAPTION_MAX_LENGTH);
       updateTrip((prev) => {
         const perEtappe = { ...(prev.pdfPhotoCaptionsByEtappe?.[key] || {}) };
         if (normalized) perEtappe[photoUrl] = normalized;
@@ -1676,6 +1754,7 @@ export default function PlanerPage() {
   const allTabs = useMemo(
     () => [
       { id: "route" as const, label: t("tabRoute"), icon: Car, module: "route" },
+      { id: "dayTrips" as const, label: "Tagesplanung", icon: Calendar, module: "route" },
       { id: "ortsinfo" as const, label: tt("tabOrtsinfo"), icon: Info, module: "route" },
       { id: "hotels" as const, label: t("tabHotels"), icon: Hotel, module: "hotels" },
       { id: "poi" as const, label: t("tabPoi"), icon: Compass, module: "poi" },
@@ -2383,6 +2462,42 @@ export default function PlanerPage() {
     return catalogLandmarkMapMarkers;
   }, [showBucketOnMap, catalogLandmarkMapMarkers]);
 
+  const evChargerMapPois = useMemo((): EvChargerMapPoi[] => {
+    const sites = trip.routes?.evChargers?.sites;
+    if (!sites?.length) return [];
+    return sites.map((s) => ({
+      id: s.id,
+      name: s.name,
+      operator: s.operator,
+      maxKw: s.maxKw,
+      lat: s.lat,
+      lng: s.lng,
+      town: s.town,
+    }));
+  }, [trip.routes?.evChargers?.searchedAt, trip.routes?.evChargers?.sites]);
+
+  const showEvChargersOnMap = trip.routes?.evChargers?.showOnMap ?? false;
+
+  const setEvChargersShowOnMap = useCallback(
+    (show: boolean) => {
+      updateTrip((prev) => {
+        const ev = prev.routes?.evChargers;
+        if (!ev) return prev;
+        const next = syncTripRouteStops({
+          ...prev,
+          routes: {
+            ...prev.routes,
+            evChargers: { ...ev, showOnMap: show },
+          },
+        });
+        saveTrip(next);
+        return next;
+      });
+      setHasUnsavedChanges(true);
+    },
+    [updateTrip]
+  );
+
   const isInCurrentRoute = useCallback(
     (name: string) => {
       const key = normalizePlaceKey(name);
@@ -2589,6 +2704,7 @@ export default function PlanerPage() {
                 ...s,
                 discoverySource: "custom" as const,
                 discoveryEtappeIndex: etappeIndex,
+                discoveryStopId: s.id,
                 discoveryCategory: result.category,
                 discoveryDescription: result.description,
                 discoveryPhotoUrl: result.photoUrl,
@@ -3436,6 +3552,7 @@ export default function PlanerPage() {
                     key={tab.id}
                     onClick={() => {
                       setActiveTab(tab.id);
+                      setShowTripList(false);
                       const el = tabsRef.current;
                       const btn = el?.querySelector(`[data-tab="${tab.id}"]`) as HTMLElement | null;
                       if (el && btn) btn.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
@@ -3453,7 +3570,17 @@ export default function PlanerPage() {
                 ))}
               </div>
 
-              <div className="relative flex-shrink-0">
+              <TripLocalFileBar
+                inline
+                trip={trip}
+                getLatestTrip={() => tripLatestRef.current}
+                hasUnsavedChanges={hasUnsavedChanges}
+                onTripImported={handleTripFileImported}
+                onFileWriteAfterBrowserSave={persistBrowserCopyForFile}
+                onFileSaveComplete={markFileSaveComplete}
+              />
+
+              <div className="absolute right-full top-0 mr-3 flex-shrink-0">
                 <button
                   onClick={() => setShowModuleSettings(!showModuleSettings)}
                   className={`w-10 h-10 flex items-center justify-center rounded-xl border transition-all ${
@@ -3469,7 +3596,7 @@ export default function PlanerPage() {
                 {showModuleSettings && (
                   <>
                     <div className="fixed inset-0 z-30" onClick={() => setShowModuleSettings(false)} />
-                    <div className="absolute right-0 top-12 z-40 bg-white rounded-2xl shadow-xl border border-gray-200 p-4 w-64">
+                    <div className="absolute left-0 top-12 z-40 bg-white rounded-2xl shadow-xl border border-gray-200 p-4 w-64">
                       <h3 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-3">{tt("modulesToggle")}</h3>
                       <div className="space-y-1.5">
                         {allTabs
@@ -3545,18 +3672,8 @@ export default function PlanerPage() {
               )}
             </div>
           )}
-        </div>
-      </div>
 
-      <div className="relative z-40 isolate">
-      <TripLocalFileBar
-        trip={trip}
-        getLatestTrip={() => tripLatestRef.current}
-        hasUnsavedChanges={hasUnsavedChanges}
-        onTripImported={handleTripFileImported}
-        onFileWriteAfterBrowserSave={persistBrowserCopyForFile}
-        onFileSaveComplete={markFileSaveComplete}
-      />
+        </div>
       </div>
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
@@ -3567,7 +3684,7 @@ export default function PlanerPage() {
         )}
         <div
           className={
-            activeTab === "report" || activeTab === "ortsinfo"
+            activeTab === "report" || activeTab === "ortsinfo" || activeTab === "dayTrips"
               ? "block max-w-3xl"
               : "grid lg:grid-cols-[380px_1fr] gap-8"
           }
@@ -3637,6 +3754,21 @@ export default function PlanerPage() {
                             onAlternatePhoto={() => void refreshStopBriefPhoto(stop.id, "alternate")}
                             imageUrlToDataUrl={imageUrlToPrintableDataUrl}
                             fileToDataUrl={fileToPrintableDataUrl}
+                            activities={(trip.activities || []).filter((a) => a.stopId === stop.id)}
+                            onAddActivity={() => addActivity(stop.id)}
+                            onUpdateActivity={updateActivity}
+                            onRemoveActivity={removeActivity}
+                            activitySuggestions={activitySuggestions[stop.id] || []}
+                            activitySuggestionsLoading={activitySuggestionsLoading === stop.id}
+                            activitySuggestionsError={activitySuggestionsError[stop.id] || null}
+                            onDiscoverActivities={() => void discoverActivitiesForStop(stop)}
+                            onAdoptActivitySuggestion={(suggestion) => adoptActivitySuggestion(stop, suggestion)}
+                            adoptedActivityNames={new Set(
+                              (trip.activities || [])
+                                .filter((a) => a.stopId === stop.id)
+                                .map((a) => normalizePlaceKey(a.title)),
+                            )}
+                            suggestionPhotos={aiPoiPhotos}
                           />
                       ))
                   )}
@@ -3666,14 +3798,23 @@ export default function PlanerPage() {
                   className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 text-xs font-semibold transition-colors"
                 >
                   <Plus className="w-3.5 h-3.5" />{tt("addVia")}</button>
-                {quickStopDrafts.map((draft) => (
+                {quickStopDrafts.filter((draft) => !quickStopConsumedRef.current.has(draft.id)).map((draft) => (
                   <div key={draft.id}>
                     <input
                       type="text"
                       value={draft.name}
                       ref={(el) => {
+                        quickStopInputRefs.current[draft.id] = el;
                         if (el && autocompleteReady) {
                           attachAutocomplete(el, (place, lat, lng) => {
+                            // Google Places kann nach `place_changed` noch ein
+                            // letztes input/change-Event auslösen. Den Draft
+                            // deshalb sofort entfernen, bevor der asynchrone
+                            // Stopp-Insert startet, damit der bereits
+                            // übernommene Ort nicht wieder im Eingabefeld
+                            // erscheint.
+                            quickStopConsumedRef.current.add(draft.id);
+                            setQuickStopDrafts((prev) => prev.filter((d) => d.id !== draft.id));
                             void commitQuickStopDraft(draft.id, { name: place, lat: lat ?? undefined, lng: lng ?? undefined });
                           });
                         }
@@ -3708,12 +3849,17 @@ export default function PlanerPage() {
                 )}
                 {currentRouteStops.map((stop, stopIndex) => (
                     (() => {
+                      const waypointOrdinal = currentRouteStops
+                        .slice(0, stopIndex + 1)
+                        .filter((s) => s.type === "stop" && s.name.trim() !== "").length;
                       const stopBadgeLabel =
                         stop.type === "start"
                           ? "A"
                           : stop.type === "end"
                             ? "B"
-                            : String(stopIndex);
+                            : stop.name.trim()
+                              ? String(waypointOrdinal)
+                              : "·";
                       const showInsertLine =
                         !!draggingRouteStopId &&
                         dropInsertIndex === stopIndex &&
@@ -3824,6 +3970,7 @@ export default function PlanerPage() {
                           ref={(el) => {
                             if (el && autocompleteReady) {
                               attachAutocomplete(el, (place, lat, lng) => {
+                                autocompleteStopSelectionRef.current[stop.id] = { value: place, at: Date.now() };
                                 if (lat != null && lng != null && stop.type === "stop") {
                                   void updateStopWithCoords(stop.id, place, lat, lng);
                                 } else if (lat != null && lng != null) {
@@ -3834,7 +3981,11 @@ export default function PlanerPage() {
                               });
                             }
                           }}
-                          onChange={(e) => updateStop(stop.id, e.target.value)}
+                          onChange={(e) => {
+                            const selected = autocompleteStopSelectionRef.current[stop.id];
+                            if (selected && Date.now() - selected.at < 1000) return;
+                            updateStop(stop.id, e.target.value);
+                          }}
                           placeholder={
                             stop.type === "start"
                               ? tt("startPh")
@@ -3893,6 +4044,39 @@ export default function PlanerPage() {
                   <Route className="w-3.5 h-3.5" />{tt("roundTripLong")}</button>
               )}
             </div>
+            )}
+
+            {activeTab === "dayTrips" && (
+              <div className="bg-white rounded-2xl p-5 shadow-sm border border-gray-100 space-y-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider">Tagesplanung</h3>
+                  <p className="mt-1 text-xs text-gray-500">Tagesausflüge nach Ausgangsort und Datum planen. Die Hauptroute bleibt unverändert.</p>
+                </div>
+                {currentRouteStops.filter((stop) => stop.isHotel && stop.name.trim()).length === 0 ? (
+                  <p className="rounded-xl bg-gray-50 px-3 py-3 text-sm text-gray-500">Markiere zuerst einen Routenort als Hotel.</p>
+                ) : currentRouteStops.filter((stop) => stop.isHotel && stop.name.trim()).map((hotelStop) => {
+                  const dayTrips = (trip.dayTrips || [])
+                    .filter((dayTrip) => dayTrip.baseStopId === hotelStop.id)
+                    .sort((a, b) => a.date.localeCompare(b.date) || a.title.localeCompare(b.title));
+                  return (
+                    <details key={`daytrips-${hotelStop.id}`} open className="rounded-xl border border-purple-100 bg-purple-50/50 p-3">
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2">
+                        <span>
+                          <span className="block text-sm font-semibold text-purple-900">Route ab {hotelStop.name}</span>
+                          <span className="block text-[11px] text-purple-700">{dayTrips.length} Tagesausflug{dayTrips.length === 1 ? "" : "e"}</span>
+                        </span>
+                        <button type="button" onClick={(event) => { event.preventDefault(); addDayTrip(hotelStop.id); }} className="rounded-lg border border-purple-200 bg-white px-2 py-1 text-[11px] font-semibold text-purple-700">+ Tagesausflug</button>
+                      </summary>
+                      <div className="mt-3 space-y-2">
+                        {dayTrips.length === 0 && <p className="text-xs text-gray-500">Noch kein Tagesausflug geplant.</p>}
+                        {dayTrips.map((dayTrip) => (
+                          <DayTripRouteEditor key={dayTrip.id} trip={dayTrip} hotel={hotelStop} onChange={(patch) => updateDayTrip(dayTrip.id, patch)} onRemove={() => removeDayTrip(dayTrip.id)} />
+                        ))}
+                      </div>
+                    </details>
+                  );
+                })}
+              </div>
             )}
 
             {/* Date & Travelers */}
@@ -3977,7 +4161,7 @@ export default function PlanerPage() {
           )}
 
           {/* Right Panel */}
-          {activeTab !== "ortsinfo" && (
+          {activeTab !== "ortsinfo" && activeTab !== "dayTrips" && (
           <div className="min-w-0">
             {/* Route Tab (shared for auto, car, train) */}
             {(activeTab === "route" || activeTab === "car" || activeTab === "train") && (
@@ -4003,6 +4187,9 @@ export default function PlanerPage() {
                     optimize={optimizeRoute}
                     onRouteCalculated={(info) => {
                       setRouteInfo(info);
+                      if (info.overviewPolyline) {
+                        routePathRef.current = decodePolyline(info.overviewPolyline);
+                      }
                       const routeKey = (activeTab === "route" || activeTab === "car" || activeTab === "train" || activeTab === "flights")
                         ? (activeTab as "route" | "car" | "train" | "flights")
                         : "route";
@@ -4038,6 +4225,17 @@ export default function PlanerPage() {
                     onAddBucketPoiAsStop={addBucketPoiAsStop}
                     isInBucketList={isInBucketList}
                     isInRoute={isInCurrentRoute}
+                    evChargerPois={evChargerMapPois}
+                    showEvChargersOnMap={showEvChargersOnMap}
+                    onToggleEvChargersOnMap={() => setEvChargersShowOnMap(!showEvChargersOnMap)}
+                    onAddEvChargerAsStop={(poi) => {
+                      void addStopSmart(
+                        `${poi.operator} — ${poi.name}${poi.town ? `, ${poi.town}` : ""}`,
+                        poi.lat,
+                        poi.lng,
+                        { discoverySource: "manual", discoveryCategory: "Ladestation" }
+                      );
+                    }}
                   />
                 </div>
 
@@ -4130,6 +4328,58 @@ export default function PlanerPage() {
                     );
                   })()}
                 </div>
+
+                {activeTab === "route" && (
+                  <EvChargersAlongRoute
+                    overviewPolyline={
+                      routeInfo?.overviewPolyline ||
+                      trip.routes?.route?.overviewPolyline
+                    }
+                    tripId={trip.id}
+                    tripName={trip.name}
+                    savedChargers={trip.routes?.evChargers}
+                    showOnMap={showEvChargersOnMap}
+                    onShowOnMapChange={setEvChargersShowOnMap}
+                    onChargersSaved={(data) => {
+                      updateTrip((prev) => {
+                        const next = syncTripRouteStops({
+                          ...prev,
+                          routes: {
+                            ...prev.routes,
+                            evChargers: { ...data, showOnMap: data.showOnMap ?? true },
+                          },
+                        });
+                        saveTrip(next);
+                        return next;
+                      });
+                      setHasUnsavedChanges(true);
+                    }}
+                    onAddStop={(name, lat, lng) => {
+                      void addStopSmart(name, lat, lng, {
+                        discoverySource: "manual",
+                        discoveryCategory: "Ladestation",
+                      });
+                    }}
+                    labels={{
+                      title: tt("evTitle"),
+                      minKw: tt("evMinKw"),
+                      search: tt("evSearch"),
+                      preset: tt("evOperators"),
+                      operators: tt("evOperators"),
+                      emptyRoute: tt("evEmptyRoute"),
+                      noResults: tt("evNoResults"),
+                      add: tt("evAdd"),
+                      loading: tt("evLoading"),
+                      hint: tt("evHint"),
+                      saveJson: tt("evSaveJson"),
+                      savedCount: tt("evSavedCount"),
+                      ocmKeyHint: tt("evOcmKeyHint"),
+                      mapOn: tt("evMapOn"),
+                      mapOff: tt("evMapOff"),
+                      jsonAuto: tt("evJsonAuto"),
+                    }}
+                  />
+                )}
 
                 {/* Etappen Breakdown */}
                 {etappen.length > 1 && (
@@ -5515,7 +5765,7 @@ export default function PlanerPage() {
                               </p>
                               {selectedPdfPhotos.map((url, capIdx) => (
                                 <div key={`cap-${eIdx}-${capIdx}`} className="flex items-center gap-2">
-                                  <img
+                                  <MediaImg
                                     src={url}
                                     alt=""
                                     className="h-10 w-10 shrink-0 rounded-md object-cover border border-gray-200"
@@ -7154,14 +7404,6 @@ export default function PlanerPage() {
       </div>
     </div>
   );
-}
-
-function haversine(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const R = 6371;
-  const dLat = (lat2 - lat1) * Math.PI / 180;
-  const dLng = (lng2 - lng1) * Math.PI / 180;
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLng / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function formatDur(seconds: number): string {
