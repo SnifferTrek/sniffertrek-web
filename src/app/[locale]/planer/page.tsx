@@ -4321,6 +4321,7 @@ export default function PlanerPage() {
                           <div className="mt-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
                             <p className="text-xs text-amber-700">
                               {tt("waypointsTooManyHint", { count: waypointCount })}
+                              <span className="ml-1">({waypointCount}/20)</span>{" "}
                               Verwende die Pfeile oder «+ Stopp auf Karte», um die Route anzupassen.
                             </p>
                           </div>
@@ -4440,6 +4441,31 @@ export default function PlanerPage() {
                                 ? { ...stop, hotelCheckIn: nextCheckIns[stop.id] }
                                 : stop
                             ),
+                          }));
+                        };
+                        const updateStayEndDate = (stayIndex: number, date: string) => {
+                          const stay = hotelStays[stayIndex];
+                          if (!stay || !date) return;
+                          const [sy, sm, sd] = stay.checkIn.split("-").map(Number);
+                          const [ey, em, ed] = date.split("-").map(Number);
+                          const nights = Math.max(
+                            1,
+                            Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86400000)
+                          );
+                          let cursor = date;
+                          const nextCheckIns: Record<string, string> = {};
+                          for (let i = stayIndex + 1; i < hotelStays.length; i++) {
+                            nextCheckIns[hotelStays[i].stop.id] = cursor;
+                            cursor = addDaysLocal(cursor, hotelStays[i].nights);
+                          }
+                          updateTrip((prev) => ({
+                            ...prev,
+                            stops: prev.stops.map((stop) => {
+                              if (stop.id === stay.stop.id) return { ...stop, hotelNights: nights };
+                              return nextCheckIns[stop.id]
+                                ? { ...stop, hotelCheckIn: nextCheckIns[stop.id] }
+                                : stop;
+                            }),
                           }));
                         };
                         const dayInfo = (index: number) => {
@@ -4604,7 +4630,16 @@ export default function PlanerPage() {
                                       className="rounded-md border border-purple-200 bg-white px-1.5 py-1 text-xs text-gray-700"
                                     />
                                   </label>
-                                  <span>→ {stay.checkOut}</span>
+                                  <label className="inline-flex items-center gap-1">
+                                    <span>bis</span>
+                                    <input
+                                      type="date"
+                                      value={stay.checkOut}
+                                      min={stay.checkIn}
+                                      onChange={(event) => updateStayEndDate(etappe.index, event.target.value)}
+                                      className="rounded-md border border-purple-200 bg-white px-1.5 py-1 text-xs text-gray-700"
+                                    />
+                                  </label>
                                   <span>· {stay.nights} {stay.nights === 1 ? "Nacht" : "Nächte"}</span>
                                   <span>· {stayGuests} {stayGuests === 1 ? "Person" : "Personen"}</span>
                                 </div>
