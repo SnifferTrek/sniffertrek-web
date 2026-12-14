@@ -67,7 +67,7 @@ export default function EvChargersAlongRoute({
   const [error, setError] = useState<string | null>(null);
   const [usedGoogleFallback, setUsedGoogleFallback] = useState(false);
   const [jsonSavedHint, setJsonSavedHint] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     if (!savedChargers?.sites?.length) return;

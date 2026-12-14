@@ -4416,25 +4416,31 @@ export default function PlanerPage() {
                           .filter((s) => s.name.trim() && s.type === "stop" && !!s.isHotel)
                           .forEach((stop) => {
                             const nights = Math.max(1, Number(stop.hotelNights) || 2);
-                            const isBookedAnchor = isBookedHotelStop(stop);
-                            const checkIn = isBookedAnchor
-                              ? stop.hotelCheckIn || ""
-                              : dateCursor || stop.hotelCheckIn || "";
+                            const checkIn = stop.hotelCheckIn || dateCursor || "";
                             const checkOut = checkIn ? addDaysLocal(checkIn, nights) : "";
                             dateCursor = checkOut || dateCursor;
                             departureDates.push(checkOut);
                             dayOffsets.push(dayOffsets[dayOffsets.length - 1] + nights);
                             hotelStays.push({ stop, checkIn, checkOut, nights });
                           });
-                        const shortDate = (dateStr: string) => {
-                          const [y, m, d] = dateStr.split("-").map(Number);
-                          return new Date(y, m - 1, d).toLocaleDateString("de-DE", { day: "numeric", month: "short" });
-                        };
-                        const stayRange = (checkIn: string, checkOut: string) => {
-                          if (!checkIn || !checkOut) return "";
-                          const sameMonth = checkIn.slice(0, 7) === checkOut.slice(0, 7);
-                          const from = sameMonth ? `${Number(checkIn.slice(8, 10))}.` : shortDate(checkIn);
-                          return `${from} → ${shortDate(checkOut)}`;
+                        const updateStayDate = (stayIndex: number, date: string) => {
+                          if (!date || !hotelStays[stayIndex]) return;
+                          const nextCheckIns = new Map<string, string>();
+                          let cursor = date;
+                          for (let i = stayIndex; i < hotelStays.length; i++) {
+                            const currentStay = hotelStays[i];
+                            nextCheckIns.set(currentStay.stop.id, cursor);
+                            cursor = addDaysLocal(cursor, currentStay.nights);
+                          }
+                          updateTrip((prev) => ({
+                            ...prev,
+                            startDate: stayIndex === 0 ? date : prev.startDate,
+                            stops: prev.stops.map((stop) =>
+                              nextCheckIns.has(stop.id)
+                                ? { ...stop, hotelCheckIn: nextCheckIns.get(stop.id) }
+                                : stop
+                            ),
+                          }));
                         };
                         const dayInfo = (index: number) => {
                           const date = departureDates[index] || "";
@@ -4588,12 +4594,19 @@ export default function PlanerPage() {
                             {isExpanded && stay && (
                               <div className="mt-2 rounded-xl border border-purple-100 bg-purple-50/50 px-4 py-3">
                                 <div className="text-sm font-semibold text-gray-900">Übernachtung in {stay.stop.name}</div>
-                                <div className="text-xs text-gray-500 mt-0.5">
-                                  {[
-                                    stayRange(stay.checkIn, stay.checkOut),
-                                    `${stay.nights} ${stay.nights === 1 ? "Nacht" : "Nächte"}`,
-                                    `${stayGuests} ${stayGuests === 1 ? "Person" : "Personen"}`,
-                                  ].filter(Boolean).join(" · ")}
+                                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-500">
+                                  <label className="inline-flex items-center gap-1">
+                                    <span>Datum</span>
+                                    <input
+                                      type="date"
+                                      value={stay.checkIn}
+                                      onChange={(event) => updateStayDate(etappe.index, event.target.value)}
+                                      className="rounded-md border border-purple-200 bg-white px-1.5 py-1 text-xs text-gray-700"
+                                    />
+                                  </label>
+                                  <span>→ {stay.checkOut}</span>
+                                  <span>· {stay.nights} {stay.nights === 1 ? "Nacht" : "Nächte"}</span>
+                                  <span>· {stayGuests} {stayGuests === 1 ? "Person" : "Personen"}</span>
                                 </div>
                                 {stayHasHotel ? (
                                   <div className="mt-3 border-t border-purple-100 pt-3">
