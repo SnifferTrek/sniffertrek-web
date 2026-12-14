@@ -3838,7 +3838,7 @@ export default function PlanerPage() {
                 ))}
               </div>
               <div
-                className="space-y-3 relative"
+                className="relative max-h-[750px] overflow-y-auto space-y-3 pr-1"
                 onDragLeave={(e) => {
                   if (!e.currentTarget.contains(e.relatedTarget as Node)) {
                     setDropInsertIndex(null);
