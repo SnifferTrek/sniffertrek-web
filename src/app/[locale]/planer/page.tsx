@@ -4403,7 +4403,9 @@ export default function PlanerPage() {
                           .filter((s) => s.name.trim() && s.type === "stop" && !!s.isHotel)
                           .forEach((stop) => {
                             const nights = Math.max(1, Number(stop.hotelNights) || 2);
-                            const checkIn = stop.hotelCheckIn || dateCursor || "";
+                            // Die Etappen werden immer chronologisch ab Reisebeginn berechnet.
+                            // Alte gespeicherte Check-ins dürfen diese Reihenfolge nicht verschieben.
+                            const checkIn = dateCursor || stop.hotelCheckIn || "";
                             const checkOut = checkIn ? addDaysLocal(checkIn, nights) : "";
                             dateCursor = checkOut || dateCursor;
                             departureDates.push(checkOut);
@@ -4412,6 +4414,16 @@ export default function PlanerPage() {
                           });
                         const updateStayDate = (stayIndex: number, date: string) => {
                           if (!date || !hotelStays[stayIndex]) return;
+                          const previousStay = hotelStays[stayIndex - 1];
+                          const adjustedPreviousNights = previousStay
+                            ? Math.max(
+                                1,
+                                Math.round(
+                                  (Date.parse(`${date}T00:00:00`) - Date.parse(`${previousStay.checkIn}T00:00:00`)) /
+                                    86400000
+                                )
+                              )
+                            : null;
                           const nextCheckIns: Record<string, string> = {};
                           let cursor = date;
                           for (let i = stayIndex; i < hotelStays.length; i++) {
@@ -4423,9 +4435,11 @@ export default function PlanerPage() {
                             ...prev,
                             startDate: stayIndex === 0 ? date : prev.startDate,
                             stops: prev.stops.map((stop) =>
-                              nextCheckIns[stop.id]
-                                ? { ...stop, hotelCheckIn: nextCheckIns[stop.id] }
-                                : stop
+                              stop.id === previousStay?.stop.id && adjustedPreviousNights
+                                ? { ...stop, hotelNights: adjustedPreviousNights }
+                                : nextCheckIns[stop.id]
+                                  ? { ...stop, hotelCheckIn: nextCheckIns[stop.id] }
+                                  : stop
                             ),
                           }));
                         };
