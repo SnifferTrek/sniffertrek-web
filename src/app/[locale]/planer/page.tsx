@@ -4425,19 +4425,19 @@ export default function PlanerPage() {
                           });
                         const updateStayDate = (stayIndex: number, date: string) => {
                           if (!date || !hotelStays[stayIndex]) return;
-                          const nextCheckIns = new Map<string, string>();
+                          const nextCheckIns: Record<string, string> = {};
                           let cursor = date;
                           for (let i = stayIndex; i < hotelStays.length; i++) {
                             const currentStay = hotelStays[i];
-                            nextCheckIns.set(currentStay.stop.id, cursor);
+                            nextCheckIns[currentStay.stop.id] = cursor;
                             cursor = addDaysLocal(cursor, currentStay.nights);
                           }
                           updateTrip((prev) => ({
                             ...prev,
                             startDate: stayIndex === 0 ? date : prev.startDate,
                             stops: prev.stops.map((stop) =>
-                              nextCheckIns.has(stop.id)
-                                ? { ...stop, hotelCheckIn: nextCheckIns.get(stop.id) }
+                              nextCheckIns[stop.id]
+                                ? { ...stop, hotelCheckIn: nextCheckIns[stop.id] }
                                 : stop
                             ),
                           }));
