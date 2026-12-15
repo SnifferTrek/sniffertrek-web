@@ -54,6 +54,50 @@ function cleanWikipediaText(text: string): string {
   );
 }
 
+function cleanWikiMarkup(text: string): string {
+  return cleanWikipediaText(
+    text
+      .replace(/\{\{[^{}]*\}\}/g, " ")
+      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
+      .replace(/\[\[([^\]]+)\]\]/g, "$1")
+      .replace(/'''?|''/g, "")
+      .replace(/<[^>]+>/g, " "),
+  );
+}
+
+async function fetchFirstWikivoyageBackgroundParagraph(
+  title: string,
+  locale: string,
+  allowLangFallback: boolean,
+): Promise<string | undefined> {
+  for (const lang of wikipediaLangsForLocale(locale, allowLangFallback)) {
+    try {
+      const params = new URLSearchParams({
+        action: "parse",
+        page: title,
+        prop: "wikitext",
+        format: "json",
+        origin: "*",
+      });
+      const response = await fetch(`https://${wikiMediaHost("wikivoyage", lang)}/w/api.php?${params}`);
+      if (!response.ok) continue;
+      const data = await response.json();
+      const wikitext = String(data?.parse?.wikitext?.["*"] || "");
+      const section = wikitext.match(/==+\s*(?:Hintergrund|Background)\s*==+[\s\S]*?(?=\n==+\s*[^=]|$)/i)?.[0];
+      if (!section) continue;
+      const paragraph = section
+        .replace(/^==+[^\n]+==+/, "")
+        .split(/\n\s*\n/)
+        .map((part) => cleanWikiMarkup(part))
+        .find(Boolean);
+      if (paragraph) return paragraph;
+    } catch {
+      // Try the next language version.
+    }
+  }
+  return undefined;
+}
+
 function isWeakWikipediaText(text?: string): boolean {
   const t = cleanWikipediaText(text || "").toLowerCase();
   if (!t) return true;
@@ -721,7 +765,10 @@ async function resolveBriefFromProject(input: {
     ) {
       return false;
     }
-    const intro = await fetchIntroByTitle(page.title, locale, wikiFallback, project);
+    const sectionParagraph = project === "wikivoyage"
+      ? await fetchFirstWikivoyageBackgroundParagraph(page.title, locale, wikiFallback)
+      : undefined;
+    const intro = sectionParagraph || await fetchIntroByTitle(page.title, locale, wikiFallback, project);
     const picked = cleanWikipediaText(intro || page.text || "");
     if (isWeakWikipediaText(picked)) return false;
     wikiRaw = picked;
