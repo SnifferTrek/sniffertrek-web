@@ -3409,7 +3409,7 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     const columnGap = 10;
     const columnW = (CONTENT_W - columnGap * (columns - 1)) / columns;
     const rowH = columns === 3 ? 48 : 54;
-    const rowsPerPage = 10;
+    const rowsPerPage = columns === 3 ? 15 : 12;
     const gridTop = y;
 
     for (let idx = 0; idx < hotelStops.length; idx++) {
