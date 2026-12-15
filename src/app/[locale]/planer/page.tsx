@@ -1634,13 +1634,14 @@ export default function PlanerPage() {
       const isHotelSplitPoint = !!toStop && toStop.type === "stop" && !!toStop.isHotel;
 
       if (isHotelSplitPoint) {
+        const destinationName = formatDisplayedPlace(toStop.name || extractCityFromAddress(leg.to));
         const km = currentLegs.reduce((s, l) => s + l.distanceMeters, 0);
         const sec = currentLegs.reduce((s, l) => s + l.durationSeconds, 0);
         result.push({
           index: etappeIdx,
           label: `Etappe ${etappeIdx + 1}`,
           from: etappeFrom,
-          to: formatDisplayedPlace(extractCityFromAddress(leg.to)),
+          to: destinationName,
           legs: [...currentLegs],
           distanceKm: Math.round(km / 1000),
           durationFormatted: formatDur(sec),
@@ -1649,7 +1650,7 @@ export default function PlanerPage() {
           hotelAddress: toStop.bookingAddress,
           hotelNights: toStop.hotelNights,
         });
-        etappeFrom = formatDisplayedPlace(extractCityFromAddress(leg.to));
+        etappeFrom = destinationName;
         currentLegs = [];
         etappeIdx++;
       }
@@ -1658,12 +1659,12 @@ export default function PlanerPage() {
     if (currentLegs.length > 0) {
       const km = currentLegs.reduce((s, l) => s + l.distanceMeters, 0);
       const sec = currentLegs.reduce((s, l) => s + l.durationSeconds, 0);
-      const endName = stops.find((s) => s.type === "end")?.name || "Ziel";
+      const endName = formatDisplayedPlace(stops.find((s) => s.type === "end")?.name || "Ziel");
       result.push({
         index: etappeIdx,
         label: `Etappe ${etappeIdx + 1}`,
         from: etappeFrom,
-        to: formatDisplayedPlace(endName),
+        to: endName,
         legs: [...currentLegs],
         distanceKm: Math.round(km / 1000),
         durationFormatted: formatDur(sec),
