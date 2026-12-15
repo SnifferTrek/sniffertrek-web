@@ -85,12 +85,13 @@ async function fetchFirstWikivoyageBackgroundParagraph(
       const wikitext = String(data?.parse?.wikitext?.["*"] || "");
       const section = wikitext.match(/==+\s*(?:Hintergrund|Background)\s*==+[\s\S]*?(?=\n==+\s*[^=]|$)/i)?.[0];
       if (!section) continue;
-      const paragraph = section
+      const backgroundText = section
         .replace(/^==+[^\n]+==+/, "")
         .split(/\n\s*\n/)
         .map((part) => cleanWikiMarkup(part))
-        .find(Boolean);
-      if (paragraph) return paragraph;
+        .filter(Boolean)
+        .join("\n\n");
+      if (backgroundText) return backgroundText;
     } catch {
       // Try the next language version.
     }
@@ -627,17 +628,17 @@ function travelBriefPrompts(
   const rules =
     lang === "de"
       ? [
-          "Aufgabe: Aus dem Quellen-Rohstoff (Wikivoyage oder Wikipedia) einen knappen Ortstext für jemanden schreiben, der dort auf der Reise ankommt.",
-          "Inhalt: Wenn im Rohstoff vorhanden, mindestens ein harter Fakt (Einwohnerzahl, Fläche, Lage oder vergleichbare Grösse) und ein prägendes historisches Detail oder Ereignis einbauen – nur wenn explizit im Rohstoff.",
-          "Stil: klar, konkret, leicht essayistisch; danach Kurzporträt des Ortes (Stadtbild, Kultur, Besonderheit).",
-          "Verboten: erfundene Zahlen oder Daten; Reisebüro-Klischees («beliebtes Reiseziel», «mediterranes Flair», «ideal für einen Zwischenstopp»); lange Absätze nur über Kanton, Land oder Region ohne Bezug zum Ort selbst.",
-          "Länge: 95–110 Wörter, Fliesstext, keine Aufzählungen, keine Emojis, kein Werbeton.",
-          "Faktenregel (streng): Nur Informationen aus dem Rohstoff. Keine neuen Personen, Daten oder Anekdoten erfinden. Unsicheres weglassen.",
+          "Aufgabe: Schreibe ein intellektuell anspruchsvolles, faktenreiches Ortsporträt für jemanden, der den Ort auf der Reise besucht.",
+          "Inhalt: Liefere konkrete Informationen, die Reisende noch nicht selbstverständlich wissen – wirtschaftliche Bedeutung, historische Entwicklung, politische Besonderheit, Stadtstruktur oder eine präzise lokale Eigenheit. Nutze mindestens zwei unterschiedliche Fakten, sofern der Rohstoff sie enthält.",
+          "Vermeide Wiederholungen: Der Ortsname darf höchstens einmal vorkommen. Keine Sätze, die nur Lage, Atmosphäre oder allgemeine Schönheit beschreiben.",
+          "Verboten: erfundene Zahlen oder Daten, Reisebüro-Klischees, «beliebtes Reiseziel», «mediterranes Flair», «ideal für einen Zwischenstopp», «malerisch», «lädt ein» und allgemeines Füllmaterial.",
+          "Länge: maximal 140 Wörter, möglichst 120–140 Wörter, Fliesstext, keine Aufzählungen, keine Emojis, kein Werbeton.",
+          "Faktenregel (streng): Nur Informationen aus dem Rohstoff. Keine neuen Personen, Daten oder Anekdoten erfinden. Wenn der Rohstoff zu wenig Fakten enthält, bleibe knapp und erfinde nichts.",
           "Sprache: ausschließlich Deutsch.",
         ].join("\n")
       : lang === "es"
-        ? "Reescribe material de Wikivoyage/Wikipedia: 95–105 palabras, solo hechos del texto fuente, sin inventar."
-        : "Rewrite Wikivoyage/Wikipedia source: 95–105 words, facts only from source, no invention.";
+        ? "Reescribe material de Wikivoyage/Wikipedia: máximo 140 palabras, hechos concretos, sin clichés ni repeticiones, solo hechos del texto fuente, sin inventar."
+        : "Rewrite Wikivoyage/Wikipedia source: maximum 140 words, concrete facts, no clichés or repetition, facts only from source, no invention.";
 
   if (lang === "de") {
     if (raw) {
@@ -723,7 +724,7 @@ async function callTravelBriefModel(
     if (!response.ok) return undefined;
     const data = await response.json();
     const summary = (data?.choices?.[0]?.message?.content || "").toString().trim();
-    return summary ? clampToApproxWords(summary, 110) : undefined;
+    return summary ? clampToApproxWords(summary, 140) : undefined;
   } catch {
     return undefined;
   }
@@ -738,7 +739,7 @@ async function refineWikipediaBrief(
   const cleaned = clampToApproxWords(cleanWikipediaText(raw), 420);
   const refined = await callTravelBriefModel(placeName, language, cleaned, coords);
   if (refined) return refined;
-  return clampToApproxWords(cleaned, 100);
+  return clampToApproxWords(cleaned, 140);
 }
 
 async function resolveBriefFromProject(input: {
@@ -891,11 +892,11 @@ export async function fetchStopBrief(input: {
   }
 
   const isVoyage = resolved.project === "wikivoyage";
-  const refined = isVoyage ? undefined : await refineWikipediaBrief(resolved.wikiRaw, name, locale, coords);
+  const refined = await refineWikipediaBrief(resolved.wikiRaw, name, locale, coords);
   const finalText = isVoyage
-    ? firstWikiTextBlock(resolved.wikiRaw)
+    ? refined || resolved.wikiRaw
     : refined || clampToApproxWords(resolved.wikiRaw, 100);
-  const wasRefined = !isVoyage && !!refined;
+  const wasRefined = !!refined;
 
   return {
     description: finalText,
