@@ -3405,6 +3405,13 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
     doc.text("Keine Hotels geplant.", M, y);
     y += 20;
   } else {
+    const columns = hotelStops.length >= 12 ? 3 : 2;
+    const columnGap = 10;
+    const columnW = (CONTENT_W - columnGap * (columns - 1)) / columns;
+    const rowH = columns === 3 ? 48 : 54;
+    const rowsPerPage = 10;
+    const gridTop = y;
+
     for (let idx = 0; idx < hotelStops.length; idx++) {
       const stop = hotelStops[idx];
       const isBooked = stopHasLodgingBooking(stop);
@@ -3412,54 +3419,62 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
       const guests = stop.hotelGuests || trip.travelers || 2;
       const rooms = stop.hotelRooms || 1;
 
-      if (y > PAGE_H - 80) {
+      if (idx > 0 && idx % (columns * rowsPerPage) === 0) {
         doc.addPage();
         pageNumber++;
-        y = M;
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(16);
+        setColor(doc, BLUE);
+        doc.text("UNTERKÜNFTE", M, M);
       }
+
+      const pageSlot = idx % (columns * rowsPerPage);
+      const col = pageSlot % columns;
+      const row = Math.floor(pageSlot / columns);
+      const colX = M + col * (columnW + columnGap);
+      const itemY = gridTop + row * rowH;
 
       // Status dot (drawn as circle) + city name
       const dotColor = isBooked ? GREEN : RED;
       doc.setFillColor(dotColor[0], dotColor[1], dotColor[2]);
       doc.setDrawColor(dotColor[0], dotColor[1], dotColor[2]);
-      drawDot(doc, M + 4, y, 3, isBooked);
+      drawDot(doc, colX + 4, itemY, 2.5, isBooked);
 
       setColor(doc, isBooked ? GREEN : RED);
       doc.setFont("helvetica", "bold");
-      doc.setFontSize(10);
-      doc.text(extractCity(stop.name), M + 14, y);
+      doc.setFontSize(columns === 3 ? 8.5 : 9.5);
+      doc.text(extractCity(stop.name), colX + 12, itemY);
 
       // Right side: dates compact
       if (checkIn) {
         doc.setFont("helvetica", "normal");
-        doc.setFontSize(9);
-        doc.text(`${formatDateDE(checkIn)} - ${formatDateDE(checkOut)}, ${nights}N`, RIGHT, y, { align: "right" });
+        doc.setFontSize(columns === 3 ? 6.8 : 7.5);
+        doc.text(`${formatDateDE(checkIn)}–${formatDateDE(checkOut)}, ${nights}N`, colX + columnW, itemY, { align: "right" });
       }
-      y += 13;
 
       // Details line: hotel name + guests/rooms + price + confirmation
       doc.setFont("helvetica", "normal");
-      doc.setFontSize(8);
+      doc.setFontSize(columns === 3 ? 6.5 : 7.2);
       const detailParts: string[] = [];
       if (stop.bookingHotelName) detailParts.push(stop.bookingHotelName);
-      if (stop.bookingAddress) detailParts.push(stop.bookingAddress);
       detailParts.push(`${guests} Pers., ${rooms} Zi.`);
       if (stop.bookingPrice) detailParts.push(`Preis: ${stop.bookingPrice}`);
       if (stop.bookingConfirmation) detailParts.push(`Nr: ${stop.bookingConfirmation}`);
 
       const detailStr = detailParts.join("  |  ");
-      const detailLines = splitTextLines(doc, detailStr, CONTENT_W - 14);
-      doc.text(detailLines, M + 14, y);
-      y += detailLines.length * 10 + 6;
+      const detailLines = splitTextLines(doc, detailStr, columnW - 12).slice(0, 2);
+      setColor(doc, GRAY);
+      doc.text(detailLines, colX + 12, itemY + 10);
 
       // Separator
-      if (idx < hotelStops.length - 1) {
+      if (row < rowsPerPage - 1 && idx < hotelStops.length - columns) {
         doc.setDrawColor(LIGHT_GRAY[0], LIGHT_GRAY[1], LIGHT_GRAY[2]);
         doc.setLineWidth(0.3);
-        doc.line(M, y, RIGHT, y);
-        y += 8;
+        doc.line(colX, itemY + rowH - 7, colX + columnW, itemY + rowH - 7);
       }
     }
+    const lastPageCount = hotelStops.length % (columns * rowsPerPage) || columns * rowsPerPage;
+    y = gridTop + Math.ceil(lastPageCount / columns) * rowH + 8;
   }
   }
 
