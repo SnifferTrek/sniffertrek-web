@@ -78,7 +78,7 @@ function firstWikiTextBlock(text: string): string {
     .split(/\n\s*\n/)
     .map((block) => cleanWikipediaText(block))
     .filter(Boolean);
-  return clampToApproxWords(blocks[0] || text, 140);
+  return blocks[0] || cleanWikipediaText(text);
 }
 
 function briefNameCandidates(name: string): string[] {
