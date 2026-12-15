@@ -73,6 +73,14 @@ export function clampToApproxWords(text: string, maxWords = 100): string {
   return `${clipped}…`;
 }
 
+function firstWikiTextBlock(text: string): string {
+  const blocks = (text || "")
+    .split(/\n\s*\n/)
+    .map((block) => cleanWikipediaText(block))
+    .filter(Boolean);
+  return clampToApproxWords(blocks[0] || text, 140);
+}
+
 function briefNameCandidates(name: string): string[] {
   const base = name.trim();
   if (!base) return [];
@@ -835,10 +843,12 @@ export async function fetchStopBrief(input: {
     };
   }
 
-  const refined = await refineWikipediaBrief(resolved.wikiRaw, name, locale, coords);
-  const finalText = refined || clampToApproxWords(resolved.wikiRaw, 100);
-  const wasRefined = !!refined;
   const isVoyage = resolved.project === "wikivoyage";
+  const refined = isVoyage ? undefined : await refineWikipediaBrief(resolved.wikiRaw, name, locale, coords);
+  const finalText = isVoyage
+    ? firstWikiTextBlock(resolved.wikiRaw)
+    : refined || clampToApproxWords(resolved.wikiRaw, 100);
+  const wasRefined = !isVoyage && !!refined;
 
   return {
     description: finalText,
