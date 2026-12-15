@@ -1608,8 +1608,8 @@ export default function PlanerPage() {
     if (hotelStops.length === 0) {
       const totalKm = routeInfo.legs.reduce((sum, l) => sum + l.distanceMeters, 0);
       const totalSec = routeInfo.legs.reduce((sum, l) => sum + l.durationSeconds, 0);
-      const startName = stops.find((s) => s.type === "start")?.name || "Start";
-      const endName = stops.find((s) => s.type === "end")?.name || "Ziel";
+      const startName = formatDisplayedPlace(stops.find((s) => s.type === "start")?.name || "Start");
+      const endName = formatDisplayedPlace(stops.find((s) => s.type === "end")?.name || "Ziel");
       return [{
         index: 0,
         label: "Etappe 1",
@@ -1624,7 +1624,7 @@ export default function PlanerPage() {
     const result: Etappe[] = [];
     let currentLegs: RouteLegInfo[] = [];
     let etappeIdx = 0;
-    const startName2 = stops.find((s) => s.type === "start")?.name || "Start";
+    const startName2 = formatDisplayedPlace(stops.find((s) => s.type === "start")?.name || "Start");
     let etappeFrom = startName2;
 
     for (let legIdx = 0; legIdx < routeInfo.legs.length; legIdx++) {
@@ -1640,7 +1640,7 @@ export default function PlanerPage() {
           index: etappeIdx,
           label: `Etappe ${etappeIdx + 1}`,
           from: etappeFrom,
-          to: extractCityFromAddress(leg.to),
+          to: formatDisplayedPlace(extractCityFromAddress(leg.to)),
           legs: [...currentLegs],
           distanceKm: Math.round(km / 1000),
           durationFormatted: formatDur(sec),
@@ -1649,7 +1649,7 @@ export default function PlanerPage() {
           hotelAddress: toStop.bookingAddress,
           hotelNights: toStop.hotelNights,
         });
-        etappeFrom = extractCityFromAddress(leg.to);
+        etappeFrom = formatDisplayedPlace(extractCityFromAddress(leg.to));
         currentLegs = [];
         etappeIdx++;
       }
@@ -1663,7 +1663,7 @@ export default function PlanerPage() {
         index: etappeIdx,
         label: `Etappe ${etappeIdx + 1}`,
         from: etappeFrom,
-        to: endName,
+        to: formatDisplayedPlace(endName),
         legs: [...currentLegs],
         distanceKm: Math.round(km / 1000),
         durationFormatted: formatDur(sec),
@@ -4619,7 +4619,7 @@ export default function PlanerPage() {
                             )}
                             {isExpanded && stay && (
                               <div className="mt-2 rounded-xl border border-purple-100 bg-purple-50/50 px-4 py-3">
-                                <div className="text-sm font-semibold text-gray-900">Übernachtung in {stay.stop.name}</div>
+                                <div className="text-sm font-semibold text-gray-900">Übernachtung in {formatDisplayedPlace(stay.stop.name)}</div>
                                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-500">
                                   <label className="inline-flex items-center gap-1">
                                     <span>Datum</span>
@@ -7443,6 +7443,20 @@ export default function PlanerPage() {
       </div>
     </div>
   );
+}
+
+function formatDisplayedPlace(value: string): string {
+  const greekMap: Record<string, string> = {
+    Α: "A", Β: "V", Γ: "G", Δ: "D", Ε: "E", Ζ: "Z", Η: "I", Θ: "Th", Ι: "I", Κ: "K", Λ: "L", Μ: "M", Ν: "N", Ξ: "X", Ο: "O", Π: "P", Ρ: "R", Σ: "S", Τ: "T", Υ: "Y", Φ: "F", Χ: "Ch", Ψ: "Ps", Ω: "O",
+    α: "a", β: "v", γ: "g", δ: "d", ε: "e", ζ: "z", η: "i", θ: "th", ι: "i", κ: "k", λ: "l", μ: "m", ν: "n", ξ: "x", ο: "o", π: "p", ρ: "r", σ: "s", ς: "s", τ: "t", υ: "y", φ: "f", χ: "ch", ψ: "ps", ω: "o",
+  };
+  const transliterated = value.replace(/[Α-Ωα-ως]/g, (char) => greekMap[char] || char);
+  return transliterated
+    .replace(/Ancient Theatre of Epidaurus/gi, "Antikes Theater von Epidaurus")
+    .replace(/Ancient Theatre/gi, "Antikes Theater")
+    .replace(/FF8R\+CGH Vaskat e krikës/gi, "Vaskat e Krikës")
+    .replace(/Ag\. Dimitriou/gi, "Ag. Dimitriou")
+    .trim();
 }
 
 function formatDur(seconds: number): string {
