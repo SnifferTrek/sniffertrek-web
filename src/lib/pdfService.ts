@@ -3561,7 +3561,20 @@ export async function generateTripPDF(opts: PdfOptions): Promise<Blob> {
 
     const dayDate = trip.startDate ? addDaysISO(trip.startDate, i) : "";
     const dayTrips = plannedDayTrips.filter((dayTrip) => normalizeTripDate(dayTrip.date) === dayDate);
-    const placeLabel = et ? formatEtappeRouteLabel(et.from, et.to) : (dayTrips[0]?.title ? `Tagesplanung · ${dayTrips[0].title}` : "Aufenthalt");
+    const stayHotel = dayDate
+      ? hotelStops.find((hotel, hotelIndex) => {
+          const dates = getHotelDates(hotel, hotelIndex, hotelStops, trip.startDate);
+          return dates.checkIn && dates.checkOut && dayDate >= dates.checkIn && dayDate < dates.checkOut;
+        })
+      : undefined;
+    const stayPlace = stayHotel ? extractCity(stayHotel.name) : undefined;
+    const placeLabel = et
+      ? formatEtappeRouteLabel(et.from, et.to)
+      : dayTrips[0]?.title
+        ? `Tagesplanung · ${dayTrips[0].title}`
+        : stayPlace
+          ? `Aufenthalt in ${stayPlace}`
+          : "Aufenthalt";
     const routeLabel = `${dayLabel}    ${placeLabel}`;
     const kmLabel = et ? `${et.distanceKm} km` : "";
     const tocRowY = y;
